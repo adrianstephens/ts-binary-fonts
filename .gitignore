@@ -5,3 +5,4 @@ scripts/transform.ts
 *.tsbuildinfo
 .vscode/edge-debug-profile
 assistant/
+esm

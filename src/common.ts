@@ -1,19 +1,24 @@
 /* eslint-disable no-debugger */
 import * as bin from '@isopodlabs/binary';
-import {Font, SFNTHeader, loadLocs, loadMetrics, ID, name} from './font';
-import {WOFF, WOFF2} from './woff';
-import {layout} from './write';
+import {Font, SFNTHeader, loadLocs, loadMetrics, ID, name} from './font.js';
+import {WOFF, WOFF2} from './woff.js';
 
-export {WOFF, WOFF2} from './woff';
-export {Font, Glyph, GlyphImage, GlyphRef, Metrics, ID} from './font';
-export {parseSVG, parseSVGpath, parseSVGshape, makeSVGPath, type SVGDocument, type SVGShape} from './svg';
-export {curveVertex,
+export {WOFF, WOFF2} from './woff.js';
+export {Font, Glyph, GlyphImage, GlyphRef, Metrics, ID} from './font.js';
+export {parseSVG, parseSVGpath, parseSVGshape, makeSVGPath, svgPath, type SVGDocument, type SVGShape} from './svg.js';
+export {CurveFlag, curveVertex,
 	ON_BEGIN, ON_CURVE, ON_END, OFF_BEZ2, OFF_BEZ3, OFF_ARC, ON_ARC,
 	type CurveSink, type CurveSource,
-	bezier2Curve, bezier3Curve, simplifyCurve,
+	curveExtent, curveExtentQuick, curveDistance, curveWinding, curveFlatten,
+	bezier2Curve, bezier3Curve, curveSimplify,
 	makeCurve, makeCurveVertex, parseCurve, transformCurve, mapCurve,
-	curvepathDistance2
-} from './curves';
+} from './curves.js';
+export {OP, type BoolOp, type BooleanOptions, curveBoolean} from './boolean.js';
+export {SEG, type Segment, type HitKind, type Intersection, type IntersectOptions,
+	lineSegment, bezier2Segment, bezier3Segment, arcSegment, segmentsFrom,
+	segmentPoint, segmentTangent, segmentSplit, segmentSlice, segmentBounds, segmentLength,
+	segmentMonotone, segmentIntersections
+} from './boolean.js';
 
 export interface FontGroup {
 	fonts: Font[];
@@ -23,6 +28,7 @@ export interface FontGroup {
 export interface AsyncFont {
 	family():		string | undefined;
 	subfamily():	string;
+	postscriptName(): string | undefined;
 	get():			Promise<Font>;
 }
 
@@ -62,7 +68,7 @@ export class TTF_OTF extends Font {
 	}
 	// the font, whatever it was read from, as an SFNT file: its directory, then the tables where the directory says they are
 	static write(font: Font) {
-		const {tables, header, size} = layout(font);
+		const {tables, header, size} = font.layout();
 		const file = new bin.growingStream();
 		header.write(file);
 		for (const e of header.tables) {
@@ -85,6 +91,7 @@ async function asyncLoadTTF_OTF(file: bin.async._stream) {
 	return {
 		family(): string | undefined { return n?.get(ID.PREF_FAMILY) ?? n?.get(ID.FAMILY); },
 		subfamily(): string { return n?.get(ID.PREF_SUBFAMILY) ?? n?.get(ID.SUBFAMILY) ?? 'Regular'; },
+		postscriptName(): string | undefined { return n?.get(ID.PS_NAME); },
 		get: async () => {
 			const font = new Font;
 			font.sfntVersion = sfnt.version;

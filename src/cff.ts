@@ -1,6 +1,6 @@
 
 import * as bin from '@isopodlabs/binary';
-import {curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3} from './curves';
+import {curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3} from './curves.js';
 import {float2} from '@isopodlabs/maths/vector';
 
 function as<T>(type: bin.Type) {

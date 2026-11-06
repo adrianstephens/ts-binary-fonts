@@ -1,9 +1,9 @@
 import * as bin from '@isopodlabs/binary';
-import { Font, vec2 } from './font';
+import { Font, vec2 } from './font.js';
 import { float2, float2x2, float2x3 } from '@isopodlabs/maths/vector';
 import { circle } from '@isopodlabs/maths/geometry';
 
-import {color, curveVertex, transformCurve, reverseCurve, direction, FILL, Fill, Layer, EXTEND} from './curves';
+import {color, curveVertex, transformCurve, reverseCurve, direction, FILL, Fill, Layer, EXTEND} from './curves.js';
 
 const u8 		= bin.UINT8;
 const u16 		= bin.UINT16_BE;

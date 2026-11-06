@@ -3,9 +3,9 @@
 import * as fs from 'fs';
 import * as zlib from 'zlib';
 import * as bin from '@isopodlabs/binary';
-import {load, loadAsync, Font, FontGroup, AsyncFont, AsyncFontGroup } from './common';
+import {load, loadAsync, Font, FontGroup, AsyncFont, AsyncFontGroup } from './common.js';
 
-export * from './common';
+export * from './common.js';
 
 bin.configureDecompression('deflate-raw', buffer => new Promise((resolve, reject) => {
 	zlib.inflateRaw(buffer, (err, result) => err ? reject(err) : resolve(result));

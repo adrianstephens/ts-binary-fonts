@@ -1,0 +1,29 @@
+{
+	"compilerOptions": {
+		"composite": true,
+		"target": "esnext",
+		"module": "es2020",
+		"moduleResolution": "bundler",
+		"rewriteRelativeImportExtensions": true,
+		"strict": true,
+		"declaration": true,
+		"stripInternal": true,
+		"skipLibCheck": true,
+		"forceConsistentCasingInFileNames": true,
+		"sourceMap": true,
+		"rootDir": "./src",
+		"outDir": "./esm"
+	},
+	"include": [
+		"src/**/*.ts"
+	],
+	"exclude": [
+		"node_modules",
+		"**/*.spec.ts"
+	],
+	"references": [
+		{ "path": "../binary/tsconfig.esm.json" },
+		{ "path": "../xml/tsconfig.esm.json" },
+		{ "path": "../maths/tsconfig.esm.json" }
+	]
+}

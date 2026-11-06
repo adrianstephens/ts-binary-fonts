@@ -1,11 +1,11 @@
 import * as bin from '@isopodlabs/binary';
 import * as xml from '@isopodlabs/xml';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2, bezier2Curve, parseCurve, transformCurve} from './curves';
-import { makeSVG, makeSVGPath, SVGlayers, extractGlyphElement, mergeGlyphSVG } from './svg';
+import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2, bezier2Curve, parseCurve, transformCurve} from './curves.js';
+import { makeSVG, makeSVGPath, SVGlayers, extractGlyphElement, mergeGlyphSVG } from './svg.js';
 
-import {CFF} from "./cff";
-import {CPAL, COLR} from "./colr";
+import {CFF} from "./cff.js";
+import {CPAL, COLR} from "./colr.js";
 
 // A component of a composite glyph. Only what the matrix cannot say is kept as flags; how its arguments are sized and
 // which of the scale forms is used are worked out again when it is written.
@@ -466,7 +466,7 @@ export class name extends bin.ReadClass({
 				[ENCODING.WIN_UCS2]: bin.String(s => s.obj.length, 'utf16be', false, 1),
 				[ENCODING.WIN_UCS4]: bin.String(s => s.obj.length, 'utf32be', false, 1),
 			}),
-			[PLATFORM.UNICODE]: bin.String(s => s.obj.length),
+			[PLATFORM.UNICODE]: bin.String(s => s.obj.length, 'utf16be', false, 1),		// (the Unicode platform's strings are UTF-16 as well)
 		})),
 	}),
 }) {
@@ -1166,7 +1166,12 @@ const sbixGlyphs = {
 				: s.offsetStream(off).read({originOffset: vec2(s16), type: TAG, data: bin.Buffer(size)}) as GlyphImage;
 		});
 	},
-	put: () => { throw new Error('sbix is read only'); },
+	put: (s: bin.stream, glyphs: GlyphImage[]) => {
+		const size		= (g: GlyphImage) => g.data.length ? 8 + g.data.length : 0;
+		const offsets	= glyphs.reduce((o, g) => (o.push(o[o.length - 1] + size(g)), o), [4 * (glyphs.length + 2)]);
+		bin.writen(s, u32, offsets);
+		glyphs.filter(g => g.data.length).forEach(g => bin.write(s, {x: s16, y: s16, type: TAG, data: bin.Buffer(g.data.length)}, {x: g.originOffset.x, y: g.originOffset.y, type: g.type, data: g.data}));
+	},
 } as unknown as bin.TypeT<GlyphImage[]>;
 
 const sbix = {
@@ -2055,16 +2060,15 @@ const DSIG = {
 //	Font
 //-----------------------------------------------------------------------------
 
-
-export function getElementById(e: xml.Element, id: string): xml.Element|undefined {
-	if (e.attributes.id === id)
-		return e;
-
-	for (const i of e.allElements()) {
-		const x = getElementById(i, id);
-		if (x)
-			return x;
-	}
+function checksum(data: Uint8Array) {
+	const view = new DataView(data.buffer, data.byteOffset, data.byteLength & ~3);
+	let sum = 0;
+	for (let i = 0; i < view.byteLength; i += 4)
+		sum = (sum + view.getUint32(i)) >>> 0;
+	// the last bytes are summed as if padded with zeros
+	for (let i = view.byteLength, shift = 24; i < data.length; i++, shift -= 8)
+		sum = (sum + (data[i] << shift)) >>> 0;
+	return sum;
 }
 
 const tableReaders = {
@@ -2119,6 +2123,7 @@ function placement(ref: GlyphRef) {
 		: m;
 }
 
+/*
 const PNGSpec = {
 	sig: bin.Expect(bin.String(8, 'latin1'), "\x89PNG\r\n\x1A\n"),
 	_: bin.Merge(bin.RemainingRepeat({
@@ -2126,13 +2131,19 @@ const PNGSpec = {
 		type:   bin.String(4),
 		_: bin.Merge(bin.Size('length', bin.Switch(s => s.lookupObj('type'), {
 			IHDR:    { IHDR: { width: u32, height: u32, bitDepth: u8 } },
-			PLTE:    { PLTE: bin.Array(s => s.lookupObj('length') / 3, { r: u8, g: u8, b: u8 }) },
-			IDAT:    { IDAT: bin.Array(1, bin.Remainder) },
+			//PLTE:    { PLTE: bin.Array(s => s.lookupObj('length') / 3, { r: u8, g: u8, b: u8 }) },
+			//IDAT:    { IDAT: bin.Array(1, bin.Remainder) },
 			default: {},
 		}))),
 	}))
 };
-type PNGSpec = bin.ReadType<typeof PNGSpec>;
+*/
+const PNGSpec = {
+	sig: bin.Expect(bin.String(8, 'latin1'), "\x89PNG\r\n\x1A\n"),
+	length: u32,
+	type:   bin.String(4),
+	IHDR: { width: u32, height: u32, bitDepth: u8 },
+};
 
 export class Font extends makeClass<{
 	[K in keyof typeof tableReaders]?: bin.ReadType<typeof tableReaders[K]>
@@ -2144,6 +2155,7 @@ export class Font extends makeClass<{
 
 	family(): string | undefined { return this.name?.get(ID.PREF_FAMILY) ?? this.name?.get(ID.FAMILY); }
 	subfamily(): string { return this.name?.get(ID.PREF_SUBFAMILY) ?? this.name?.get(ID.SUBFAMILY) ?? 'Regular'; }
+	postscriptName(): string | undefined { return this.name?.get(ID.PS_NAME); }
 
 	// Every table of the file as it was read -- those with no reader here too -- so that a font can be written out
 	// again without losing what is not understood. Tables are decoded lazily from these bytes, which are never
@@ -2245,9 +2257,31 @@ export class Font extends makeClass<{
 
 		} else if (this.CBLC && this.CBDT) {
 			const i 	=  argmin(this.CBLC.bitmapSizes, i => Math.abs(i.ppemX - ppem));
-			return this.CBLC.bitmapSizes[i].getGlyph(i, this.CBDT.data);
+			return this.CBLC.bitmapSizes[i].getGlyph(id, this.CBDT.data);
 		}
 	}
+	// the size of the largest bitmap strike, in pixels per em, or 0 where the font has none
+	bitmapPpem() {
+		return Math.max(0, ...(this.sbix?.strikes.map(s => s.ppem) ?? this.CBLC?.bitmapSizes.map(s => s.ppemX) ?? this.EBLC?.bitmapSizes.map(s => s.ppemX) ?? []));
+	}
+
+	// Replaces the image a glyph has in the sbix strike of a size: its own, even where it took another glyph's. CBDT and EBDT images cannot be written yet.
+	setGlyphImage(id: number, ppem: number, image: GlyphImage) {
+		const strike = this.sbix?.strikes.find(s => s.ppem === ppem);
+		if (!strike)
+			throw new Error(`the font has no sbix strike of ${ppem} ppem`);
+		if (!Number.isInteger(id) || id < 0 || id >= strike.glyphs.length)
+			throw new RangeError(`no glyph ${id}`);
+
+		const before	= strike.glyphs[id];
+		const set		= (g: GlyphImage) => {
+			strike.glyphs[id] = g;
+			this.modified.add('sbix');
+		};
+		set(image);
+		return {undo: () => set(before), redo: () => set(image)};
+	}
+
 	getGlyphCOLR(id: number) {
 		return this.COLR && this.COLR.getGlyph(this, this.CPAL, id);
 	}
@@ -2269,17 +2303,21 @@ export class Font extends makeClass<{
 		};
 		// a PNG's size is in its header: width and height, big-endian, after the signature and chunk name
 		const image		= () => {
-			const ppem	= Math.max(0, ...(this.sbix?.strikes.map(s => s.ppem) ?? this.CBLC?.bitmapSizes.map(s => s.ppemX) ?? this.EBLC?.bitmapSizes.map(s => s.ppemX) ?? []));
+			const ppem	= this.bitmapPpem();
 			const img	= ppem && this.getGlyphImage(id, ppem);
 			if (!img || !img.type.startsWith('png') || img.data.length < 24)
 				return;
 			const k		= (this.head?.units_per_em || 1000) / ppem;
 
+			try {
 			const png	= new bin.stream(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength)).read(PNGSpec);
 			const w		= (png.IHDR?.width ?? 0) * k, h = (png.IHDR?.height ?? 0) * k;
 			const x		= img.originOffset.x * k, y = -(img.originOffset.y * k + h);
 			const href	= 'data:image/png;base64,' + btoa(Array.from(img.data, b => String.fromCharCode(b)).join(''));
 			return makeSVG([new xml.Element('image', {href, x, y, width: w, height: h})], new float2.extent(float2(x, y), float2(x + w, y + h)));
+			} catch (e) {
+				console.log('bugger');
+			}
 		};
 		const svg = ((convert & 1) && layers()) || table() || ((convert & 2) && outline()) || ((convert & 4) && image());
 		return svg || undefined;
@@ -2425,7 +2463,8 @@ export class Font extends makeClass<{
 			s.write(SVG, {
 				version: 0,
 				documents: svg!.documents.map((d, i) => {
-					return {...d, doc: i === index ? bin.text.encode(text, 'utf8') : d.doc.subarray(0, d.doc_length), doc_length: 0};
+					const doc = i === index ? bin.text.encode(text, 'utf8') : d.doc.subarray(0, d.doc_length);
+					return {...d, doc, doc_length: doc.length};
 				}),
 				reserved: 0
 			});
@@ -2444,5 +2483,131 @@ export class Font extends makeClass<{
 
 	}
 
+	///
+
+
+	layout() {
+		const tables	= new Map(this.rawTables);
+		const glyphdata	= this.glyphdata;
+	
+		// a table as the font reads it, and a way to put it back with what followed it in the file
+		const open = <K extends Parameters<Font['decodeTable']>[0]>(tag: K) => {
+			const raw = tables.get(tag);
+			if (!raw)
+				return undefined;
+			const table = this.decodeTable(tag, raw);
+			return {table, store: () => {
+				const out = Uint8Array.from(raw);
+				out.set(this.encodeTable(tag, table));
+				tables.set(tag, out);
+			}};
+		};
+		const head = open('head');
+	
+		if (!glyphdata) {
+			// a font whose glyphs were decoded from a form with no glyf of its own (a WOFF2 with the glyf transform) has nothing
+			// to write them from, and a file without them would be silently wrong
+			if (!tables.has('glyf') && !tables.has('CFF ') && !tables.has('CFF2') && (this.cached.length || this.numGlyphs()))
+				throw new Error('this font\'s glyphs were read from a transformed WOFF2 and cannot be written yet');
+	
+		} else {
+			let longLoca	= this.head?.indexToLocFormat === 1;
+			const rebuilt	= this.modified.has('glyf') || !tables.has('glyf');
+	
+			if (rebuilt) {
+				const offsets: number[] = [];
+				let total = 0;
+				for (const g of glyphdata) {
+					offsets.push(total);
+					total += (g.length + 3) & ~3;
+				}
+				offsets.push(total);
+	
+				const glyf = new Uint8Array(total);
+				glyphdata.forEach((g, i) => glyf.set(g, offsets[i]));
+				tables.set('glyf', glyf);
+	
+				longLoca	= total >= 0x20000;
+				const s		= new bin.growingStream();
+				bin.writen(s, longLoca ? u32 : u16, longLoca ? offsets : offsets.map(o => o / 2));
+	
+				tables.set('loca', s.terminate());
+			}
+	
+			if (this.hmtx && (this.modified.has('hmtx') || !tables.has('hmtx')))
+				tables.set('hmtx', saveMetrics(this.hmtx));
+	
+			if (this.modified.size || rebuilt) {
+				// head, hhea and maxp's fields that summarise the glyphs, made to cover the glyphs that have been edited
+				if (head) {
+					const h = head.table;
+					h.indexToLocFormat = longLoca ? 1 : 0;
+					for (const {min, max} of this.edits.values()) {
+						h.min.x = Math.min(h.min.x, min.x);
+						h.min.y = Math.min(h.min.y, min.y);
+						h.max.x = Math.max(h.max.x, max.x);
+						h.max.y = Math.max(h.max.y, max.y);
+					}
+					h.modified = new Date();
+					head.store();
+				}
+	
+				const hhea = open('hhea');
+				if (hhea) {
+					const h = hhea.table;
+					const advance = (id: number) => this.hmtx?.metrics[Math.min(id, this.hmtx.metrics.length - 1)]?.advance ?? 0;
+					for (const [id, {min, max}] of this.edits) {
+						h.advanceMax		= Math.max(h.advanceMax, advance(id));
+						h.minASideBearing	= Math.min(h.minASideBearing, min.x);					// the left side bearing is xMin
+						h.minBSideBearing	= Math.min(h.minBSideBearing, advance(id) - max.x);
+						h.maxExtent			= Math.max(h.maxExtent, max.x);							// lsb + (xMax - xMin)
+					}
+					hhea.store();
+				}
+	
+				const maxp = open('maxp');
+				if (maxp && maxp.table.version >= 0x00010000) {
+					for (const {points, contours, components} of this.edits.values()) {
+						maxp.table.maxPoints	= Math.max(maxp.table.maxPoints, points);
+						maxp.table.maxContours	= Math.max(maxp.table.maxContours, contours);
+						if (components)
+							maxp.table.maxComponentElements = Math.max(maxp.table.maxComponentElements, components);
+					}
+					maxp.store();
+				}
+			}
+		}
+	
+		if (this.sbix && this.modified.has('sbix'))
+			tables.set('sbix', this.encodeTable('sbix', this.sbix));
+
+		const tags				= [...tables.keys()].sort();
+		const num_tables		= tags.length;
+		const entry_selector	= Math.floor(Math.log2(num_tables));
+		const search_range		= 16 << entry_selector;
+	
+		// head's adjustment is not part of the checksum it adjusts, and is worked out from the rest of the file
+		const adjust = (adjustment: number) => {
+			if (head) {
+				head.table.checksum_adj = adjustment;
+				head.store();
+			}
+		};
+		adjust(0);
+	
+		let size = 12 + 16 * num_tables;
+		const entries = tags.map(tag => {
+			const data		= tables.get(tag)!;
+			const length	= data.length;
+			const offset	= size;
+			size += (length + 3) & ~3;
+			return {tag, checksum: checksum(data), offset, length};
+		});
+	
+		const header = new SFNTHeader({version: this.sfntVersion, num_tables, search_range, entry_selector, range_shift: num_tables * 16 - search_range, tables: entries});
+		adjust((0xB1B0AFBA - entries.reduce((sum, e) => (sum + e.checksum) >>> 0, checksum(bin.toBytes(header)))) >>> 0);
+		return {tables, header, size};
+	}
+	
 
 }

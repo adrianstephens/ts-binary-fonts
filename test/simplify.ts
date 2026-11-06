@@ -51,6 +51,26 @@ function checkCircle() {
 		throw new Error(`collinear lines did not merge: ${JSON.stringify(sq)}`);
 }
 
+// a stroke as a pointer gives it, 3 pixels apart and a pixel unsteady, comes back as a few curves that stay near it, with a sharp turn kept
+function checkStroke() {
+	let seed = 7;
+	const noise = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 - 0.5; };
+	const stroke = (at: (t: number) => number[], length: number) =>
+		Array.from({length: Math.floor(length / 3) + 1}, (_, i) => { const p = at(i * 3 / length); return float2(p[0] + noise() * 1.6, p[1] + noise() * 1.6); });
+	const tol = 2;
+	const cases: [string, float2[], number][] = [
+		['arc', stroke(t => [100 + 80 * Math.cos(Math.PI * t), 100 + 80 * Math.sin(Math.PI * t)], 250), 8],
+		['corner', stroke(t => t < 0.5 ? [20 + t * 160, 20 + t * 160] : [100 + (t - 0.5) * 160, 100 - (t - 0.5) * 160], 230), 5],
+	];
+	for (const [name, points, most] of cases) {
+		const fitted = fontbin.simplifyCurve(points.map((p, i) => fontbin.curveVertex(p.x, p.y, i ? i == points.length - 1 ? fontbin.ON_END : fontbin.ON_CURVE : fontbin.ON_BEGIN)), tol, {corner: Math.PI / 3, noisy: true});
+		const dev = Math.max(...points.map(p => distToPolyline(p, flatten(fitted))));
+		console.log(`stroke ${name}: ${points.length} points -> ${fitted.length} vertices, farthest point ${dev.toFixed(2)}`);
+		if (fitted.length > most || dev > tol * 1.25 || fitted[0].flags !== fontbin.ON_BEGIN || fitted[fitted.length - 1].flags !== fontbin.ON_END)
+			throw new Error(`stroke ${name} did not fit well`);
+	}
+}
+
 async function checkFont(file: string, quadratic: boolean) {
 	const loaded = await fontbin.loadFile(file);
 	const font = loaded instanceof fontbin.Font ? loaded : (loaded as any)?.fonts?.[0];
@@ -62,7 +82,7 @@ async function checkFont(file: string, quadratic: boolean) {
 		const curve = font.getGlyphCurves(id);
 		if (!curve.length)
 			continue;
-		const simple = fontbin.simplifyCurve(curve, TOL, quadratic);
+		const simple = fontbin.simplifyCurve(curve, TOL, {quadratic});
 		const dev = deviation(curve, simple);
 		before += curve.length;
 		after += simple.length;
@@ -78,6 +98,7 @@ async function checkFont(file: string, quadratic: boolean) {
 
 (async() => {
 	checkCircle();
+	checkStroke();
 	await checkFont(FONT, false);
 	await checkFont(FONT, true);
 	await checkFont(__dirname + '/ALGER.TTF', true);

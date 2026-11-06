@@ -2,7 +2,7 @@ import * as xml from '@isopodlabs/xml';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
 import { bezier3Curve, parseCurve, makeCurve, transformCurve, curveExtent, type curveVertex, type CurveSink, type CurveSource, type Layer, ArcParams, color, FILL, Fill, EXTEND,
 	putRect, putRoundedRect, putEllipse, putPolygon,
-} from './curves';
+} from './curves.js';
 
 const numbers = (text: string | undefined) => (text?.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g) ?? []).map(Number);
 const length = (text: string | undefined, fallback = 0) => text === undefined ? fallback : (numbers(text)[0] ?? fallback);
@@ -66,6 +66,22 @@ export function makeSVGPath(source: CurveSource) {
 	});
 	return commands.map(c => c.command + c.params.map(i => i.toString()).join(',')).join('');
 }
+
+
+// the outline as path data: contours that begin at an ON_BEGIN, left open where they end at an ON_END
+export function svgPath(p: Iterable<curveVertex>) {
+	let d = '';
+	parseCurve(p).run({
+		Begin:	a => { d += `M${a.x},${a.y}`; },
+		// the line that closes a contour is the path's own Z
+		Line:	(_a, b) => { /*if (p[at![1]].flags !== ON_BEGIN)*/ d += `L${b.x},${b.y}`; },
+		Bezier2: (_a, b, c) => { d += `Q${b.x},${b.y},${c.x},${c.y}`; },
+		Bezier3: (_a, b, c, e) => { d += `C${b.x},${b.y},${c.x},${c.y},${e.x},${e.y}`; },
+		End:	open => { d += open ? '' : 'Z'; },
+	});
+	return d;
+}
+
 
 // SVG path data. Coordinates are used as written (makeSVGPath's y flip is not undone). Subpaths are closed implicitly,
 // as parseCurve closes them, unless keepOpen, which adds no closing segment and tells End whether the subpath was open.
@@ -246,9 +262,9 @@ export function makeSVG(children: xml.Element[], extent: float2.extent) {
 		xmlns:			"http://www.w3.org/2000/svg",
 		['xmlns:xlink']:"http://www.w3.org/1999/xlink",
 		version:		"1.1",
-		viewBox:		`${extent.min.x} ${extent.min.y} ${extent.extent().x} ${extent.extent().y}`,
-		width:			extent.extent().x,
-		height:			extent.extent().y
+		viewBox:		`${extent.min.x} ${extent.min.y} ${extent.size().x} ${extent.size().y}`,
+		width:			extent.size().x,
+		height:			extent.size().y
 	}, children);
 }
 
@@ -338,7 +354,7 @@ export function fillSVGviewBox(svg: xml.Element) {
 		const paths		= (e: xml.Element): void => e.allElements().forEach(i => i.name === 'path' ? extent.combine(curveExtent(parseSVGpath(i.attributes.d))) : paths(i));
 		paths(body);
 		if (isFinite(extent.min.x))
-			svg.attributes.viewBox = `${extent.min.x} ${extent.min.y} ${extent.extent().x} ${extent.extent().y}`;
+			svg.attributes.viewBox = `${extent.min.x} ${extent.min.y} ${extent.size().x} ${extent.size().y}`;
 	}
 }
 

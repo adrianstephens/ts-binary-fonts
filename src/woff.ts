@@ -1,8 +1,7 @@
 import * as xml from '@isopodlabs/xml';
 import * as bin from '@isopodlabs/binary';
-import {Font, vec2, Glyph, GlyphSerialiser, loadLocs, loadMetrics, readComposite, contoursToCurve} from './font';
+import {Font, vec2, Glyph, GlyphSerialiser, loadLocs, loadMetrics, readComposite, contoursToCurve} from './font.js';
 import {float2} from '@isopodlabs/maths/vector';
-import {layout} from './write';
 
 const TAG		= bin.String(4);
 const u8 		= bin.UINT8;
@@ -93,7 +92,7 @@ export class WOFF extends Font {
 	// the font, whatever it was read from, as a file of this format: the tables an SFNT file would have, compressed
 	static async write(font: Font) {
 		const deflate = bin.compress('deflate');
-		const {tables, header: directory, size: sfntSize} = layout(font);
+		const {tables, header: directory, size: sfntSize} = font.layout();
 		const tags = directory.tables.map(e => e.tag);
 	
 		const packed: Uint8Array[] = [];
@@ -469,7 +468,7 @@ export class WOFF2 extends Font {
 	// the font, whatever it was read from, as a file of this format: the tables an SFNT file would have, compressed
 	static async write(font: Font) {
 		const brotli = bin.compress('brotli');
-		const {tables, size: sfntSize} = layout(font);
+		const {tables, size: sfntSize} = font.layout();
 		// loca must follow glyf
 		const tags = [...tables.keys()].filter(t => t !== 'loca');
 		if (tables.has('loca'))

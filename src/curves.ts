@@ -1,6 +1,8 @@
 import { float2, reflect, float2x2, float2x3, max_circle_point, mid, lerp, normalise }  from '@isopodlabs/maths/vector';
 import { Matrix } from '@isopodlabs/maths/linear';
-import { circle, bezier3, line2, bezier2, bezierSpline2, bezierSpline3, bezier2DistanceSq, bezier2Crossings } from '@isopodlabs/maths/geometry';
+import { circle, bezier3, line2, bezier2, bezierSpline2, bezierSpline3, bezierDistanceSq, bezierCrossings, ellipseStationary, crossesRay,
+	bezier2Flatten, bezier3Flatten
+ } from '@isopodlabs/maths/geometry';
 
 export interface color {
 	r: number,
@@ -13,13 +15,24 @@ export interface color {
 //	curves
 //-----------------------------------------------------------------------------
 
-export const ON_BEGIN	= 0;
-export const ON_CURVE	= 1;
-export const ON_END		= 4;	// an on-curve point that ends a contour left open, which is otherwise closed back to its begin point
-export const OFF_BEZ2	= 2;
-export const OFF_BEZ3	= 3;
-export const OFF_ARC	= 8;
-export const ON_ARC		= 9;
+// The flags of a curve's points. As a const enum, a page that only needs the numbers has them put in its code when it is compiled,
+// and so does not load this package (`import { CurveFlag }`); the constants are the same values, for everything else.
+export const enum CurveFlag {
+	ON_BEGIN	= 0,
+	ON_CURVE	= 1,
+	ON_END		= 4,	// an on-curve point that ends a contour left open, which is otherwise closed back to its begin point
+	OFF_BEZ2	= 2,
+	OFF_BEZ3	= 3,
+	OFF_ARC		= 8,
+	ON_ARC		= 9,
+}
+export const ON_BEGIN	= CurveFlag.ON_BEGIN;
+export const ON_CURVE	= CurveFlag.ON_CURVE;
+export const ON_END		= CurveFlag.ON_END;
+export const OFF_BEZ2	= CurveFlag.OFF_BEZ2;
+export const OFF_BEZ3	= CurveFlag.OFF_BEZ3;
+export const OFF_ARC	= CurveFlag.OFF_ARC;
+export const ON_ARC		= CurveFlag.ON_ARC;
 
 export interface curveVertex<T extends number = number> {
 	x: number, y: number, flags: T;
@@ -36,6 +49,13 @@ export function makeCurveVertex<T extends number>(pt: float2, flags: T) {
 }
 
 function pos(v: curveVertex<any>) { return float2(v.x, v.y); }
+
+export function mapCurve<T extends number>(curve: curveVertex<T>[] | undefined, apply: (v: float2) => float2) {
+	return curve ? curve.map(i => makeCurveVertex(apply(pos(i)), i.flags)) : [];
+}
+export function transformCurve<T extends number>(curve: curveVertex<T>[] | undefined, transform: float2x3) {
+	return mapCurve(curve, p => transform.mulPos(p));
+}
 
 export function reverseCurve(curve: curveVertex[]) {
 	for (let i = 0, e = curve.length; i != e;) {
@@ -85,12 +105,6 @@ export function direction(curve: curveVertex[]) {
 	return next.sub(pos(curve[mini])).cross(pos(curve[mini]).sub(prev)) < 0;
 }
 
-export function mapCurve<T extends number>(curve: curveVertex<T>[] | undefined, apply: (v: float2) => float2) {
-	return curve ? curve.map(i => makeCurveVertex(apply(pos(i)), i.flags)) : [];
-}
-export function transformCurve<T extends number>(curve: curveVertex<T>[] | undefined, transform: float2x3) {
-	return mapCurve(curve, p => transform.mulPos(p));
-}
 
 //	translate between points-on-curve format and radii/angle format
 export class ArcParams {
@@ -98,9 +112,9 @@ export class ArcParams {
 
 	static make2off(p0: float2, p1: float2, p2: float2, p3: float2) {	// 2 off-curve
 		const	m0	= float2x2(p3.sub(p0), p1.sub(p0));		//chord, incoming direction
-		const	d1t	= m0.inverse().mul(p2.sub(p3));		//outgoing direction
-		const	s	= -d1t.x / (2 * d1t.y);						//shear to make d1, d2 reflections of each other
-		const	r	= Math.sqrt(1 + s * s) / 2;					//radius
+		const	d1t	= m0.inverse().mul(p2.sub(p3));			//outgoing direction
+		const	s	= -d1t.x / (2 * d1t.y);					//shear to make d1, d2 reflections of each other
+		const	r	= Math.sqrt(1 + s * s) / 2;				//radius
 		const	mi	= m0.matmul(float2x2(float2(1, 0), float2(-s, 1)));
 		const	sc	= max_circle_point(mi as float2x2);
 	
@@ -118,7 +132,7 @@ export class ArcParams {
 	}
 
 	matrix()	{
-		return float2.rotate(this.angle).matmul(float2.scale(float2(this.radii.x, this.radii.y)));
+		return float2.rotate(this.angle).matmul(float2.scale(this.radii));
 	}
 	fix_radii(p0: float2, p1: float2) {
 		const	d1	= this.matrix().inverse().mul(p1.sub(p0).scale(0.5));
@@ -143,20 +157,145 @@ export class ArcParams {
 		return float2x3(m.x, m.y, middle.add(m.mul(d1.scale(y / Math.sqrt(d2)).perp())));
 	}
 	control_points(p0: float2, p1: float2) {
-		const	e	= this.ellipse(p0, p1);
-		const	ei	= e.inverse();
-		let		c0	= ei.mulPos(p0);
-		let		c1	= ei.mulPos(p1);
-		if (this.clockwise) {
-			c0 = c0.add(c0.perp().scale(2));
-			c1 = c1.sub(c1.perp().scale(2));
-		} else {
-			c0 = c0.sub(c0.perp().scale(2));
-			c1 = c1.add(c1.perp().scale(2));
-		}
-		return [e.mulPos(c0), e.mulPos(c1)];
+		return this.ArcShape(p0, p1).controlPoints();
+	}
+	
+	ArcShape(p0: float2, p1: float2) {
+		const	e		= this.ellipse(p0, p1);
+		const	ei		= e.inverse();
+		const	c0		= ei.mulPos(p0), c1 = ei.mulPos(p1);
+		const	theta0	= Math.atan2(c0.y, c0.x);
+		const	sweep	= Math.atan2(c1.y, c1.x) - theta0;
+		return new ArcShape(e, ei, theta0, this.clockwise ? (sweep <=0 ? sweep + 2 * Math.PI : sweep) : (sweep >= 0 ? sweep - 2 * Math.PI : sweep));
 	}
 };
+
+export class ArcShape {
+	constructor(public frame: float2x3, public iframe: float2x3, public theta0: number, public sweep: number) {}
+	// the parameter of the point of the arc at angle theta, where the angle is on the arc, or undefined
+	param(theta: number): number | undefined {
+		if (this.sweep === 0)
+			return;
+		const	tau	= Math.PI * 2;
+		const	d	= (theta - this.theta0) % tau;
+		const	a	= this.sweep > 0 ? (d < 0 ? d + tau : d) : (d > 0 ? d - tau : d);
+		return this.sweep > 0 ? (a <= this.sweep ? a / this.sweep : undefined) : (a >= this.sweep ? a / this.sweep : undefined);
+	}
+	// p is in the space where the ellipse is the unit circle
+	within(p: float2): boolean {
+		return this.param(Math.atan2(p.y, p.x)) !== undefined;
+	}
+	evaluate(t: number)	{ return this.frame.mulPos(float2.cossin(this.theta0 + t * this.sweep)); }
+	tangent(t: number)	{ return this.frame.mulDir(float2.cossin(this.theta0 + t * this.sweep).perp().scale(this.sweep));}
+	evaluateWithDir(t: number) {
+		const	cossin	= float2.cossin(this.theta0 + t * this.sweep);
+		return {pos: this.frame.mulPos(cossin), dir: this.frame.mulDir(cossin.perp().scale(this.sweep))};
+	}
+	lengthTo(_t: number) { return 0; }//TBD
+	split(t: number) {
+		return [
+			new ArcShape(this.frame, this.iframe, this.theta0, t * this.sweep),
+			new ArcShape(this.frame, this.iframe, this.theta0 + t * this.sweep, (1 - t) * this.sweep),
+		];
+	}
+	// the two off-curve points of the arc in vertices form, read straight off the ellipse this shape already holds
+	controlPoints() {
+		const	c0		= float2.cossin(this.theta0), c1 = float2.cossin(this.theta0 + this.sweep);
+		const	[a, b]	= this.sweep > 0
+			? [c0.add(c0.perp().scale(2)), c1.sub(c1.perp().scale(2))]
+			: [c0.sub(c0.perp().scale(2)), c1.add(c1.perp().scale(2))];
+		return [this.frame.mulPos(a), this.frame.mulPos(b)];
+	}
+
+	// appends the points after the start of a polyline within `tolerance` of the arc; out is expected to end at the start
+	flatten(out: float2[], tolerance: number) {
+		const	a		= this.frame.x.lensq() + this.frame.y.lensq(), det = this.frame.x.cross(this.frame.y);
+		const	radius	= Math.sqrt((a + Math.sqrt(Math.max(0, a * a - 4 * det * det))) / 2);	// largest scale of the ellipse's map
+		const	step	= tolerance < radius ? 2 * Math.acos(1 - tolerance / radius) : Math.PI;	// the chord of a step sags by at most tolerance
+		const	n		= Math.max(1, Math.ceil(Math.abs(this.sweep) / step));
+		for (let i = 1; i <= n; i++)
+			out.push(this.evaluate(i / n));
+		return out;
+	}
+
+	closest(p: float2): float2 {
+		const	p0	= this.evaluate(0);
+		const	p1	= this.evaluate(1);
+		let		best = p0, bestD = p0.sub(p).lensq();
+		const	d1	= p1.sub(p).lensq();
+		if (d1 < bestD) {
+			best	= p1;
+			bestD	= d1;
+		}
+
+		const	radii	= float2(this.frame.x.len(), this.frame.y.len());
+		for (const u of ellipseStationary(radii, this.iframe.mulPos(p))) {
+			if (this.within(u)) {
+				const	q = this.frame.mulPos(u), d = q.sub(p).lensq();
+				if (d < bestD) {
+					best	= q;
+					bestD	= d;
+				}
+			}
+		}
+		return best;
+	}
+	distanceSq(p: float2) {
+		return this.closest(p).sub(p).lensq();
+	}
+	// the signed number of times the arc crosses a ray from p towards +x. It is split at its own y-turning points and
+	// each piece judged by the same half-open rule as crossesRay, so a crossing at a vertex two arcs share counts once
+	// and a tangency counts not at all
+	winding(p: float2) {
+		const	tau		= 2 * Math.PI;
+		const	sweep	= Math.abs(this.sweep);
+		const	base	= Math.atan2(this.frame.y.y, this.frame.x.y);
+		const	turns: number[] = [];
+		for (const angle of [base, base + Math.PI]) {
+			const	rel	= (((angle - this.theta0) * Math.sign(this.sweep)) % tau + tau) % tau;
+			if (rel > 1e-9 && rel < sweep - 1e-9)
+				turns.push(rel / sweep);
+		}
+		turns.sort((a, b) => a - b);
+		const	ts		= [0, ...turns, 1];
+		let		w		= 0;
+		for (let k = 1; k < ts.length; k++) {
+			const	y0	= this.evaluate(ts[k - 1]).y - p.y, y1 = this.evaluate(ts[k]).y - p.y;
+			if ((y0 <= 0) !== (y1 > 0))
+				continue;
+			// monotone in y between the turns, so bisection finds its one crossing
+			let		lo	= ts[k - 1], hi = ts[k];
+			for (let i = 0; i < 40; i++) {
+				const	m	= (lo + hi) / 2;
+				if ((this.evaluate(m).y - p.y <= 0) === (y0 <= 0))
+					lo = m;
+				else
+					hi = m;
+			}
+			if (this.evaluate((lo + hi) / 2).x > p.x)
+				w += y1 > y0 ? 1 : -1;
+		}
+		return w;
+	}
+	crossings(p: float2) {
+		return Math.abs(this.winding(p));
+	}
+
+	// distance along dir from the origin to where the ray first meets the arc, or Infinity
+	support(dir: float2) {
+		// in the space where the ellipse is the unit circle, the ray starts at z with direction d
+		const	d		= this.iframe.mulDir(dir);
+		const	z		= this.iframe.z;
+		const	A		= d.lensq();
+		const	B		= z.dot(d);
+		const	discr	= B * B - A * (z.lensq() - 1);
+		if (discr < 0)
+			return Infinity;
+
+		const	sq		= Math.sqrt(discr);
+		return [(-B - sq) / A, (-B + sq) / A].find(t => t > 1e-9 && this.within(z.add(d.scale(t)))) ?? Infinity;
+	}
+}
 
 export interface CurveSink {
 	Begin(a: float2):void;
@@ -172,7 +311,7 @@ export interface CurveSource {
 	run(sink: Partial<CurveSink>):void;
 }
 
-export function parseCurve(curves: curveVertex[]): CurveSource {
+export function parseCurve(curves: Iterable<curveVertex>): CurveSource {
 	let start			= float2(0, 0);
 	let prev			= float2(0, 0);
 	let prev2			= float2(0, 0);
@@ -310,75 +449,86 @@ export function curveMaker(out: curveVertex[]): CurveSink {
 	};
 }
 
+function sinkDrawer(sink: Partial<CurveSink>) {
+	let a: float2;
+	const move	= (to: float2) => { sink.Begin?.(to); a = to; return drawer; };
+	const line	= (to: float2) => { sink.Line?.(a!, to); a = to; return drawer; };
+	const quad	= (b: float2, c: float2) => { sink.Bezier2?.(a!, b, c); a = c; return drawer; };
+	const cubic	= (b: float2, c: float2, d: float2) => { sink.Bezier3?.(a!, b, c, d); a = d; return drawer; };
+	const arc	= (ap: ArcParams, to: float2) => {
+		const	cp = ap.control_points(a, to);
+		sink.Arc?.(a, cp[0], cp[1], to);
+		a = to;
+		return drawer;
+	};
+
+	const drawer = {
+		move, line, arc, quad, cubic,
+		end: (open?: boolean) => sink.End?.(open),
+		hline: (s: number) => line(float2(s, a!.y)),
+		vline: (s: number) => line(float2(a!.x, s)),
+		/*
+		rect: (p0: float2, p1: float2) => move(p0).vline(p0.y).hline(p1.x).vline(p0.y).hline(p0.x),
+		
+		polygon: (p: float2[]) => { move(p[0]); p.slice(1).forEach(line); },
+
+		roundedRect: (p0: float2, p1: float2, r: float2) => {
+			const ap = new ArcParams(r, 0, true, false);
+			return move(float2(p0.x + r.x, p0.y))
+				.hline(p1.x - r.x).arc(ap, float2(p1.x, p0.y + r.y))
+				.vline(p1.y - r.y).arc(ap, float2(p1.x - r.x, p1.y))
+				.hline(p0.x + r.x).arc(ap, float2(p0.x, p1.y - r.y))
+				.vline(p0.y + r.y).arc(ap, float2(p0.x + r.x, p0.y));
+		},
+
+		ellipse: (c: float2, r: float2) => {
+			const ap = new ArcParams(r, 0, false, true);
+			return move(float2(c.x + r.x, c.y)).arc(ap, float2(c.x - r.x, c.y)).arc(ap, float2(c.x + r.x, c.y));
+		},
+*/
+	};
+	return drawer;
+}
+
 export function putRect(p0: float2, p1: float2) : CurveSource {
 	return {
 		run(sink: Partial<CurveSink>) {
-			sink.Begin?.(p0);
-			sink.Line?.(p0, float2(p1.x, p0.y));
-			sink.Line?.(float2(p1.x, p0.y), p1);
-			sink.Line?.(p1, float2(p0.x, p1.y));
-			sink.End?.();
+			sinkDrawer(sink).move(p0).line(float2(p1.x, p0.y)).line(p1).line(float2(p0.x, p1.y)).end();
 		}
 	};
 }
 export function putRoundedRect(p0: float2, p1: float2, r: float2) : CurveSource {
+	const ap = new ArcParams(r, 0, true, false);
 	return {
 		run(sink: Partial<CurveSink>) {
-			let a: float2;
-			const move = (to: float2) => { sink.Begin?.(to); a = to; };
-			const line = (to: float2) => { sink.Line?.(a!, to); a = to; };
-			const hline = (s: number) => line(float2(s, a!.y));
-			const vline = (s: number) => line(float2(a!.x, s));
-
-			const	ap = new ArcParams(r, 0, true, false);
-			const arc = (to: float2) => {
-				const	cp = ap.control_points(a, to);
-				sink.Arc?.(a, cp[0], cp[1], to);
-				a = to;
-			};
-
-			move(float2(p0.x + r.x, p0.y));
-			hline(p1.x - r.x);
-			arc(float2(p1.x, p0.y + r.y));
-			vline(p1.y - r.y);
-			arc(float2(p1.x - r.x, p1.y));
-			hline(p0.x + r.x);
-			arc(float2(p0.x, p1.y - r.y));
-			vline(p0.y + r.y);
-			arc(float2(p0.x + r.x, p0.y));
-			sink.End?.();
+			sinkDrawer(sink)	.move(float2(p0.x + r.x, p0.y))
+			.hline(p1.x - r.x)	.arc(ap, float2(p1.x, p0.y + r.y))
+			.vline(p1.y - r.y)	.arc(ap, float2(p1.x - r.x, p1.y))
+			.hline(p0.x + r.x)	.arc(ap, float2(p0.x, p1.y - r.y))
+			.vline(p0.y + r.y)	.arc(ap, float2(p0.x + r.x, p0.y))
+			.end();
 		}
 	};
 }
-export function putEllipse(c: float2, r: float2) {
+export function putEllipse(c: float2, r: float2) : CurveSource {
+	const ap = new ArcParams(r, 0, false, true);
 	return {
 		run(sink: Partial<CurveSink>) {
-			let a: float2;
-			const move = (to: float2) => { sink.Begin?.(to); a = to; };
-			const ap = new ArcParams(r, 0, false, true);
-			const arc = (to: float2) => {
-				const	cp = ap.control_points(a, to);
-				sink.Arc?.(a, cp[0], cp[1], to);
-				a = to;
-			};
-			move(float2(c.x + r.x, c.y));
-			arc(float2(c.x - r.x, c.y));
-			arc(float2(c.x + r.x, c.y));
-			sink.End?.();
+			sinkDrawer(sink).move(float2(c.x + r.x, c.y))
+				.arc(ap, float2(c.x - r.x, c.y))
+				.arc(ap, float2(c.x + r.x, c.y))
+			.end();
 		}
 	};
 }
 
-export function putPolygon(p: float2[], close: boolean) {
+export function putPolygon(p: float2[], close: boolean) : CurveSource {
 	return {
 		run(sink: Partial<CurveSink>) {
-			let a: float2;
-			const move = (to: float2) => { sink.Begin?.(to); a = to; };
-			const line = (to: float2) => { sink.Line?.(a!, to); a = to; };
-
-			move(p[0]);
-			p.slice(1).forEach(line);
-			sink.End?.(!close);
+			const drawer = sinkDrawer(sink);
+			drawer.move(p[0]);
+			p.slice(1).forEach(drawer.line);
+			drawer.end(!close);
 		}
 	};
 }
@@ -390,7 +540,7 @@ export function makeCurve(source: CurveSource, out = [] as curveVertex[]): curve
 	return out;
 }
 
-export function curveExtent(source: CurveSource) {
+export function curveExtent(source: CurveSource): float2.extent {
 	const ext = new float2.extent;
 	source.run({
 		Begin(a) 				{ ext.add(a); },
@@ -403,8 +553,24 @@ export function curveExtent(source: CurveSource) {
 	return ext;
 }
 
-export function curveExtentQuick(source: curveVertex[]) {
+export function curveExtentQuick(source: curveVertex[]): float2.extent {
 	return float2.extent.from(source.map(pos));
+}
+
+// each contour of a curve as a polygon, within `tolerance` of the curve
+export function curveFlatten(curve: curveVertex[], tolerance: number) {
+	const contours: float2[][] = [];
+	let out: float2[] = [];
+	parseCurve(bezier3Curve(curve, tolerance)).run({
+		Begin(a)			{ out = [a]; },
+		Line(_a, b)			{ out.push(b); },
+		Bezier2(a, b, c)	{ bezier2Flatten(out, new bezier2(a, b, c), tolerance); },
+		Bezier3(a, b, c, d) { bezier3Flatten(out, new bezier3(a, b, c, d), tolerance); },
+		Arc(a, b, c, d)		{ ArcParams.make2off(a, b, c, d).ArcShape(a, d).flatten(out, tolerance); },
+		Arc3(a, b, c)		{ ArcParams.make1off(a, b, c).ArcShape(a, c).flatten(out, tolerance); },
+		End()				{ if (out.length > 2) contours.push(out); out = []; },
+	});
+	return contours;
 }
 
 //-----------------------------------------------------------------------------
@@ -419,34 +585,22 @@ function stripImpliedPoints(curve: curveVertex[]) {
 	});
 }
 
-
 // an arc as cubics, at most a quarter turn each: the arc is a circular arc in the space of its ellipse, which the
 // ellipse's affine map carries (along with any bezier's control points) straight into place
 export function arcToCubics(params: ArcParams, p0: float2, p1: float2): bezierSpline3<float2> {
-	const	e		= params.ellipse(p0, p1);
-	const	ei		= e.inverse();
-	const	c0		= ei.mulPos(p0), c1 = ei.mulPos(p1);
-	const	theta0	= Math.atan2(c0.y, c0.x);
-	let		sweep	= Math.atan2(c1.y, c1.x) - theta0;
-	if (params.clockwise) {			// travels in the direction of perp(c0), ie increasing angle
-		if (sweep <= 0)
-			sweep += 2 * Math.PI;
-	} else if (sweep >= 0) {
-		sweep -= 2 * Math.PI;
-	}
-
-	const	n		= Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-9));
-	const	step	= sweep / n;
+	const	arc 	= params.ArcShape(p0, p1);
+	const	n		= Math.max(1, Math.ceil(Math.abs(arc.sweep) / (Math.PI / 2) - 1e-9));
+	const	step	= arc.sweep / n;
 	const	k		= 4 / 3 * Math.tan(step / 4);
 
 	return new bezierSpline3([p0,
 		...Array.from({length: n}, (_, i) => {
-		const	a	= float2.cossin(theta0 + i * step);
-		const	d	= float2.cossin(theta0 + (i + 1) * step);
+		const	a	= float2.cossin(arc.theta0 + i * step);
+		const	d	= float2.cossin(arc.theta0 + (i + 1) * step);
 		return [
-			e.mulPos(a.add(a.perp().scale(k))),
-			e.mulPos(d.sub(d.perp().scale(k))),
-			i == n - 1	? p1 : e.mulPos(d)
+			arc.frame.mulPos(a.add(a.perp().scale(k))),
+			arc.frame.mulPos(d.sub(d.perp().scale(k))),
+			i == n - 1	? p1 : arc.frame.mulPos(d)
 		];
 	}).flat()]);
 }
@@ -563,13 +717,6 @@ export function bezier2Curve(curve: curveVertex[], tol: number) {
 //-----------------------------------------------------------------------------
 
 type Emit = (sink: CurveSink) => void;
-interface Segment {
-	bez:	bezier3<float2>;	// the segment as a cubic, for fitting
-	emit:	Emit;				// the segment as it was
-}
-
-const CORNER	= Math.cos(Math.PI / 6);	// a sharper turn than this is kept as a corner, a gentler one may be merged across
-
 function segmentDir(b: bezier3<float2>, end: boolean) {
 	const	[p, ...q] = end ? [b.c3, b.c2, b.c1, b.c0] : [b.c0, b.c1, b.c2, b.c3];
 	return normalise(q.map(i => end ? p.sub(i) : i.sub(p)).find(d => d.lensq() > 0) ?? float2(1, 0));
@@ -603,11 +750,11 @@ function quadChain(c: float2[]): Fitted {
 }
 
 function cubicFitted(bez: bezier3<float2>): Fitted {
-	const	d2 = bez.spline().deriv().deriv(), d2x = d2.map(c => c.x), d2y = d2.map(c => c.y);
 	return {
 		evaluate:	t => bez.evaluate(t),
 		tangent:	t => bez.tangent(t),
-		accel:		t => float2(d2x.evaluate(t), d2y.evaluate(t)),
+		// the second differences of the control points, blended: no polynomial, which has no second derivative of a straight cubic
+		accel:		t => lerp(bez.c2.sub(bez.c1.scale(2)).add(bez.c0), bez.c3.sub(bez.c2.scale(2)).add(bez.c1), t).scale(6),
 		emit:		sink => sink.Bezier3(bez.c0, bez.c1, bez.c2, bez.c3),
 	};
 }
@@ -708,12 +855,46 @@ function distToSegment(q: float2, a: float2, b: float2) {
 	return q.sub(a.add(ab.scale(Math.min(1, Math.max(0, q.sub(a).dot(ab) / (ab.lensq() || 1)))))).len();
 }
 
-// whether the cubic strays more than tol from the polyline between the points, midway between each pair of them
-function bulges(bez: Fitted, p: float2[], u: number[], tol: number) {
-	return u.slice(1).some((u1, k) => {
-		const	q = bez.evaluate((u[k] + u1) / 2);
-		return Math.min(...p.slice(Math.max(0, k - 2), k + 3).slice(1).map((b, i) => distToSegment(q, p[Math.max(0, k - 2) + i], b))) > tol;
+// points along a polyline, vertices and between them no further than step apart
+function densify(poly: float2[], step: number) {
+	return poly.flatMap((b, i) => {
+		const	a = poly[i - 1], n = a ? Math.max(1, Math.ceil(b.sub(a).len() / step)) : 1;
+		return Array.from({length: n}, (_, m) => a ? lerp(a, b, (m + 1) / n) : b);
 	});
+}
+
+// whether every point is within tol of the polyline, which runs the same way as they do: the chord one is near is near the last one's, so the search goes outward from there
+// and stops at the first chord near enough; a chord whose box (grown by tol) leaves the point out is passed over without measuring it
+function allNear(points: float2[], poly: float2[], tol: number) {
+	const	chords = poly.length - 1;
+	let		j = 0;
+	return points.every(p => {
+		const	near = (k: number) => {
+			const	a = poly[k], b = poly[k + 1];
+			return k >= 0 && k < chords
+				&& p.x >= Math.min(a.x, b.x) - tol && p.x <= Math.max(a.x, b.x) + tol && p.y >= Math.min(a.y, b.y) - tol && p.y <= Math.max(a.y, b.y) + tol
+				&& distToSegment(p, a, b) <= tol;
+		};
+		for (let d = 0; d <= chords; d++) {
+			const	k = near(j + d) ? j + d : near(j - d) ? j - d : -1;
+			if (k >= 0) {
+				j = k;
+				return true;
+			}
+		}
+		return false;
+	});
+}
+
+// whether the curve and the polyline of the points stay within tol of each other, all along both, however sparsely the points were sampled
+function closeTo(f: Fitted, q: float2[], tol: number) {
+	const	length	= q.reduce((sum, pt, i) => sum + (i ? pt.sub(q[i - 1]).len() : 0), 0);
+	const	curve	= (step: number) => {
+		const	n = Math.min(1024, Math.max(8, Math.ceil(length / step)));
+		return Array.from({length: n + 1}, (_, i) => f.evaluate(i / n));
+	};
+	// most curves that do not fit are seen not to by looking along them coarsely
+	return allNear(curve(4 * tol), q, tol) && (c => allNear(c, q, tol) && allNear(densify(q, tol), c, tol))(curve(tol));
 }
 
 // a single curve through the points, with the end tangents given, if one is within tol of all of them
@@ -722,7 +903,7 @@ function fitCurve(p: float2[], u: number[], t1: float2, t2: float2, tol: number,
 		const	f = make(p, u, t1, t2);
 		if (!f)
 			return;
-		if (p.every((pt, i) => f.evaluate(u[i]).sub(pt).len() <= tol) && !bulges(f, p, u, tol))
+		if (closeTo(f, p, tol))
 			return f;
 		u = u.map((t, i) => {
 			const	q	= f.evaluate(t).sub(p[i]), v = f.tangent(t);
@@ -741,39 +922,15 @@ function fitLine(p: float2[], tol: number) {
 	});
 }
 
-function isCorner(a: Segment, b: Segment) {
-	return segmentDir(a.bez, true).dot(segmentDir(b.bez, false)) < CORNER;
-}
-
-// points along a run of smooth segments, with the unit tangent at each and the index of each segment's first; t0 and t1 are the tangents at its two ends
-// each segment has enough points that its chords lie within tol/8 of it, and are no longer than 16 tol
-function sampleRun(run: Segment[], t0: float2, t1: float2, tol: number) {
-	const	p: float2[] = [], t: float2[] = [], starts: number[] = [];
-	run.forEach((seg, i) => {
-		const	b	= seg.bez;
-		const	n	= Math.min(64, Math.max(2, Math.ceil(b.c3.sub(b.c0).len() / (16 * tol)), Math.ceil(Math.sqrt(6 * Math.max(b.c2.sub(b.c1.scale(2)).add(b.c0).len(), b.c3.sub(b.c2.scale(2)).add(b.c1).len()) / tol))));
-		starts.push(p.length);
-		for (let m = 0; m < n; m++) {
-			p.push(b.evaluate(m / n));
-			// at a joint between segments the tangent is the mean of the two sides, which suits polylines too
-			t.push(m ? normalise(b.tangent(m / n)) : i ? normalise(segmentDir(run[i - 1].bez, true).add(segmentDir(b, false))) : t0);
-		}
-	});
-	starts.push(p.length);
-	p.push(run[run.length - 1].bez.c3);
-	t.push(t1);
-	return {p, t, starts};
-}
-
-// the longest pieces of a run that are each a line or cubic within tol, with the breaks free to fall anywhere along it
-function simplifyRun(run: Segment[], t0: float2, t1: float2, tol: number, quad: boolean, sink: CurveSink) {
-	const	{p, t, starts}	= sampleRun(run, t0, t1, tol);
+// the longest pieces of samples, with the unit tangent at each, that are each a line or a curve within tol, with the breaks free to fall anywhere along them;
+// `exact` gives what a stretch of samples already is (a piece that need not be fitted), where it is one
+function fitSamples(p: float2[], t: float2[], tol: number, quad: boolean, exact: (i: number, j: number) => Emit | undefined, sink: CurveSink) {
 	const	last	= p.length - 1;
 
 	const	fit = (i: number, j: number): Emit | undefined => {
-		const	seg = starts.indexOf(i);
-		if (seg >= 0 && starts[seg + 1] == j)
-			return run[seg].emit;
+		const	known = exact(i, j);
+		if (known)
+			return known;
 
 		const	q = p.slice(i, j + 1);
 		if (fitLine(q, tol))
@@ -816,66 +973,145 @@ function simplifyRun(run: Segment[], t0: float2, t1: float2, tol: number, quad: 
 	}
 }
 
-// the contour as lines and cubics, each run of smooth segments simplified on its own
-function simplifyContour(segs: Segment[], closed: boolean, tol: number, quad: boolean, sink: CurveSink) {
-	const	n		= segs.length;
-	// a closed contour starts at a corner when it has one, so that no run has to span its begin point
-	const	first	= closed ? Math.max(0, segs.findIndex((s, i) => isCorner(segs[(i || n) - 1], s))) : 0;
-	const	ordered	= [...segs.slice(first), ...segs.slice(0, first)];
-	const	loop	= closed && !isCorner(ordered[n - 1], ordered[0]);
-	const	dir0	= loop ? normalise(segmentDir(ordered[n - 1].bez, true).add(segmentDir(ordered[0].bez, false))) : segmentDir(ordered[0].bez, false);
+export interface SimplifyOptions {
+	quadratic?:	boolean;	// lines and quadratics, rather than lines and cubics
+	corner?:	number;		// a turn sharper than this (radians), seen over `window`, is a corner that is kept; a gentler one may be smoothed over
+	window?:	number;		// how far (arc length) either side of a point its direction is taken over; 4 tol
+	noisy?:		boolean;	// the points are samples with noise in them (a pointer's), so one sharp turn is one corner and not a run of them
+}
 
-	sink.Begin(ordered[0].bez.c0);
-	for (let i = 0, j = 1; j <= n; j++) {
-		if (j == n || isCorner(ordered[j - 1], ordered[j])) {
-			simplifyRun(ordered.slice(i, j), i ? segmentDir(ordered[i].bez, false) : dir0, j == n && loop ? dir0 : segmentDir(ordered[j - 1].bez, true), tol, quad, sink);
-			i = j;
+// a contour as points along it, with the segments they came from
+interface Flat {
+	p:		float2[];
+	tin:	(float2 | undefined)[];						// the direction a point is reached in, and left in, where the segment on that side gives it (a curve does; a short line does not)
+	tout:	(float2 | undefined)[];
+	segs:	{from: number, to: number, emit: Emit}[];	// the points each segment spans, and how it was written
+	closed:		boolean;
+}
+
+function flatten(curve: curveVertex[], tol: number, window: number): Flat {
+	const	flat: Flat = {p: [], tin: [], tout: [], segs: [], closed: true};
+	const	add = (pt: float2, tin?: float2, tout = tin) => { flat.p.push(pt); flat.tin.push(tin); flat.tout.push(tout); };
+
+	const	curveTo = (b: bezier3<float2>, emit: Emit) => {
+		const	n = Math.min(64, Math.max(2, Math.ceil(b.c3.sub(b.c0).len() / (16 * tol)), Math.ceil(Math.sqrt(6 * Math.max(b.c2.sub(b.c1.scale(2)).add(b.c0).len(), b.c3.sub(b.c2.scale(2)).add(b.c1).len()) / tol))));
+		const	from = flat.p.length - 1;
+		flat.tout[from] = segmentDir(b, false);
+		for (let m = 1; m < n; m++)
+			add(b.evaluate(m / n), normalise(b.tangent(m / n)));
+		add(b.c3, segmentDir(b, true), undefined);
+		flat.segs.push({from, to: flat.p.length - 1, emit});
+	};
+	parseCurve(curve).run({
+		Begin(a)			{ add(a); },
+		Line(a, b)			{
+			if (a.sub(b).lensq() > 0) {
+				// a line shorter than a couple of windows says little of the way the path goes: a pointer's stroke is hundreds of them
+				const	d = a.sub(b).len() < 2 * window ? undefined : normalise(b.sub(a));
+				const	from = flat.p.length - 1;
+				flat.tout[from] = d;
+				add(b, d, undefined);
+				flat.segs.push({from, to: flat.p.length - 1, emit: s => s.Line(a, b)});
+			}
+		},
+		Bezier2(a, b, c)	{ curveTo(new bezier3(a, lerp(a, b, 2 / 3), lerp(c, b, 2 / 3), c), s => s.Bezier2(a, b, c)); },
+		Bezier3(a, b, c, d)	{ curveTo(new bezier3(a, b, c, d), s => s.Bezier3(a, b, c, d)); },
+		Arc(a, b, c, d)		{ for (const s of arcToCubics(ArcParams.make2off(a, b, c, d), a, d)) curveTo(new bezier3(s.c0, s.c1, s.c2, s.c3), e => e.Bezier3(s.c0, s.c1, s.c2, s.c3)); },
+		Arc3(a, b, c)		{ for (const s of arcToCubics(ArcParams.make1off(a, b, c), a, c)) curveTo(new bezier3(s.c0, s.c1, s.c2, s.c3), e => e.Bezier3(s.c0, s.c1, s.c2, s.c3)); },
+		End(open)			{ flat.closed = !open; },
+	});
+	return flat;
+}
+
+function simplifyFlat(flat: Flat, tol: number, options: SimplifyOptions, sink: CurveSink) {
+	const	{closed, segs} = flat;
+	const	corner	= options.corner ?? Math.PI / 6, w = options.window ?? 4 * tol;
+	// a closed contour ends where it began, so that point is there once
+	const	N		= flat.p.length - (closed ? 1 : 0);
+	const	wrap	= (i: number) => closed ? ((i % N) + N) % N : Math.max(0, Math.min(N - 1, i));
+	const	P		= (i: number) => flat.p[wrap(i)];
+	// where one has got to, going one way from a point, once it has gone far enough (or can go no further)
+	const	reach	= (i: number, side: 1 | -1, limit = N) => {
+		let		j = i, d = 0;
+		while (d < w && Math.abs(j - i) < limit && (closed || (j + side >= 0 && j + side < N))) {
+			d += P(j + side).sub(P(j)).len();
+			j += side;
 		}
+		return j;
+	};
+	const	joints	= new Set(segs.map(s => s.from % N));
+	// how sharply the path turns at a joint, seen over the window either side of it
+	const	turn	= (i: number) => {
+		const	before = P(i).sub(P(reach(i, -1))), after = P(reach(i, 1)).sub(P(i));
+		return before.lensq() > 0 && after.lensq() > 0 ? Math.acos(Math.max(-1, Math.min(1, normalise(before).dot(normalise(after))))) : 0;
+	};
+	const	turns	= new Map([...joints].map(i => [i, turn(i)] as const));
+	// a corner is the sharpest turn in its neighbourhood, which one sharp turn would otherwise spread over several joints
+	const	corners	= [...joints].filter(i => {
+		const	a = turns.get(i)!;
+		if (a <= corner || (!closed && (i === 0 || i === N - 1)))
+			return false;
+		for (let k = reach(i, -1); options.noisy && k <= reach(i, 1); k++) {
+			const	b = turns.get(wrap(k));
+			if (k !== i && b !== undefined && (b > a || (b === a && k < i)))
+				return false;
+		}
+		return true;
+	}).sort((a, b) => a - b);
+
+	// the runs between corners, by where they begin and how many points they take
+	const	runs: {start: number, length: number}[] = [];
+	if (closed) {
+		const	starts = corners.length ? corners : [0];
+		// each run ends where the next begins, and the last where the first does
+		starts.forEach((c, k) => runs.push({start: c, length: starts.length === 1 ? N + 1 : (starts[(k + 1) % starts.length] - c + N) % N + 1}));
+	} else {
+		const	ends = [0, ...corners, N - 1];
+		ends.slice(1).forEach((e, k) => runs.push({start: ends[k], length: e - ends[k] + 1}));
+	}
+
+	sink.Begin(P(runs[0].start));
+	for (const {start, length} of runs) {
+		const	g	= (m: number) => wrap(start + m);
+		const	p	= Array.from({length}, (_, m) => P(start + m));
+		// a point's direction: exact inside a curve; elsewhere the way the path goes over a few tol either side, and only the way it goes on, or came, at the ends of a run
+		const	t	= p.map((pt, m) => {
+			// where the segments either side give it: both (at a joint, the mean of the two), or the one on the side the run is on at its ends
+			const	tin = m ? flat.tin[g(m)] : undefined, tout = m < length - 1 ? flat.tout[g(m)] : undefined;
+			const	known = tin && tout ? normalise(tin.add(tout)) : tin ?? tout;
+			if (known)
+				return known;
+			const	a = m ? reach(start + m, -1, m) : start + m, b = m < length - 1 ? reach(start + m, 1, length - 1 - m) : start + m;
+			const	d = P(b).sub(P(a));
+			return d.lensq() ? normalise(d) : float2(1, 0);
+		});
+		// a piece of the run that is one of the segments is put out as it was
+		const	known = new Map(segs.map(sg => [((sg.from - start) % N + N) % N, sg] as const));
+		const	exact = (i: number, j: number) => {
+			const	sg = known.get(i);
+			return sg && sg.to - sg.from === j - i ? sg.emit : undefined;
+		};
+		fitSamples(p, t, tol, !!options.quadratic, exact, sink);
 	}
 	sink.End(!closed);
 }
 
-function simplifyContourVertices(curve: curveVertex[], tol: number, quadratic: boolean) {
-	const	out: curveVertex[] = [];
-	const	sink = curveMaker(out);
-	let		segs: Segment[] = [];
-	const	add = (bez: bezier3<float2>, emit: Emit = s => s.Bezier3(bez.c0, bez.c1, bez.c2, bez.c3)) => segs.push({bez, emit});
-
-	parseCurve(curve).run({
-		Begin()				{ segs = []; },
-		Line(a, b)			{
-			if (a.sub(b).lensq() > 0)
-				add(new bezier3(a, lerp(a, b, 1 / 3), lerp(a, b, 2 / 3), b), s => s.Line(a, b));
-		},
-		Bezier2(a, b, c)	{ add(new bezier3(a, lerp(a, b, 2 / 3), lerp(c, b, 2 / 3), c), s => s.Bezier2(a, b, c)); },
-		Bezier3(a, b, c, d)	{ add(new bezier3(a, b, c, d)); },
-		Arc(a, b, c, d)		{
-			for (const s of arcToCubics(ArcParams.make2off(a, b, c, d), a, d))
-				add(s);
-		},
-		Arc3(a, b, c)		{
-			for (const s of arcToCubics(ArcParams.make1off(a, b, c), a, c))
-				add(s);
-		},
-		End(open)			{
-			if (segs.length)
-				simplifyContour(segs, !open, tol, quadratic, sink);
-		},
-	});
-	return quadratic ? bezier2Curve(stripImpliedPoints(out), tol) : out;
-}
-
 /**
- * Fewer control points for the same shape: runs of consecutive segments between corners are merged into lines and cubics, or with `quadratic` into lines and quadratics,
- * wherever all of it stays within tol of the original. Arcs become cubics (or quadratics) even where not merged.
+ * Fewer control points for the same shape: the contours are flattened to points, and each stretch between corners is fitted again as the fewest lines and cubics
+ * (or with `quadratic` quadratics) that stay within tol of it. A segment that cannot be merged with its neighbours is put out as it was; arcs become cubics.
  */
-export function simplifyCurve(curve: curveVertex[], tol: number, quadratic = false) {
+export function curveSimplify(curve: curveVertex[], tol: number, options: SimplifyOptions = {}) {
 	const	out: curveVertex[] = [];
 	for (let i = 0, j = 1; i < curve.length; j++) {
 		if (j == curve.length || curve[j].flags === ON_BEGIN) {
-			const	contour = curve.slice(i, j), simple = simplifyContourVertices(contour, tol, quadratic);
+			const	contour = curve.slice(i, j), flat = flatten(contour, tol, options.window ?? 4 * tol);
+			let		simple: curveVertex[] = [];
+			if (flat.p.length > 1)
+				simplifyFlat(flat, tol, options, curveMaker(simple));
+			if (options.quadratic)
+				simple = bezier2Curve(stripImpliedPoints(simple), tol);
 			// a contour that is already as compact as can be found is kept as it was
-			const	keep = simple.length >= contour.length && !(quadratic && contour.some(v => v.flags > OFF_BEZ2));
+			const	keep = simple.length >= contour.length && !(options.quadratic && contour.some(v => v.flags > OFF_BEZ2));
 			out.push(...(keep ? contour : simple));
 			i = j;
 		}
@@ -883,25 +1119,129 @@ export function simplifyCurve(curve: curveVertex[], tol: number, quadratic = fal
 	return out;
 }
 
-export function curvepathDistance2(p: float2, curve: bezier2Curve): number {
+export function curveDistance(p: float2, curve: bezier2Curve): number {
 	let d2 = Infinity, crossings = 0;
 
 	parseCurve(curve).run({
 		Line(a, b) {
 			const line = new line2(a, b);
 			d2 = Math.min(d2, line.distanceSq(p));
-			if (line.crossesRay(p))
+			if (line.crossings(p))
 				++crossings;
 		},
 		Bezier2(a, b, c) {
 			const bez = new bezier2(a, b, c);
-			d2 = Math.min(d2, bezier2DistanceSq(p, bez));
-			crossings += bezier2Crossings(p, bez);
+			d2 = Math.min(d2, bezierDistanceSq(p, bez));
+			crossings += bezierCrossings(p, bez);
+		},
+		Bezier3(a, b, c, d)	{
+			const bez = new bezier3(a, b, c, d);
+			d2 = Math.min(d2, bezierDistanceSq(p, bez));
+			crossings += bezierCrossings(p, bez);
+		},
+		Arc(a, b, c, d)		{
+			const ap = ArcParams.make2off(a, b, c, d).ArcShape(a, d);
+			d2 = Math.min(d2, ap.distanceSq(p));
+			crossings += ap.crossings(p);
+		},
+		Arc3(a, b, c)		{
+			const ap = ArcParams.make1off(a, b, c).ArcShape(a, c);
+			d2 = Math.min(d2, ap.distanceSq(p));
+			crossings += ap.crossings(p);
 		},
 	});
 
 	// d2 can come out a rounding error below zero for a point on the curve itself
 	return (crossings & 1 ? -1 : 1) * Math.sqrt(Math.max(d2, 0));
+}
+
+// the signed number of times a ray from p towards +x crosses a quadratic or cubic bezier. Each piece between two
+// y-turning points crosses at most once, and is judged by the same half-open rule as crossesRay, so a crossing at a
+// vertex two segments share falls to the one that starts there, and a tangency or a spike contributes nothing
+function bezierWinding(p: float2, bez: bezier2<float2> | bezier3<float2>) {
+	const	s		= bez.spline().sub(p);
+	const	x		= s.map(c => c.x), y = s.map(c => c.y);
+	const	turns	= [0, ...y.deriv().realRoots().filter(t => t > 1e-9 && t < 1 - 1e-9).sort((a, b) => a - b), 1];
+	let		w		= 0;
+	for (let k = 1; k < turns.length; k++) {
+		const	t0	= turns[k - 1], t1 = turns[k];
+		const	y0	= y.evaluate(t0), y1 = y.evaluate(t1);
+		if ((y0 <= 0) !== (y1 > 0))
+			continue;
+		// monotone in y between the turns, so bisection finds its one crossing
+		let		a	= t0, b = t1;
+		for (let i = 0; i < 40; i++) {
+			const	m	= (a + b) / 2;
+			if ((y.evaluate(m) <= 0) === (y0 <= 0))
+				a = m;
+			else
+				b = m;
+		}
+		if (x.evaluate((a + b) / 2) > 0)
+			w += y1 > y0 ? 1 : -1;
+	}
+	return w;
+}
+
+/**
+ * The winding number of a path round p: plus one for each time it runs anticlockwise about p, minus one clockwise. A
+ * point is inside under the non-zero rule where this is not zero, which is what fonts and SVG fill by.
+ */
+export function curveWinding(p: float2, curve: curveVertex[] | CurveSource): number {
+	// where the ray runs along an edge the count depends on the convention rather than the geometry, so the query is
+	// nudged a hair off the point asked about; the winding is constant across the neighbourhood of any point that is
+	// not itself on the path, so the answer is the one that belongs to the point
+	const	q	= p.add(float2(0, 1e-12 * (1 + Math.abs(p.x) + Math.abs(p.y))));
+	let		w	= 0;
+	(Array.isArray(curve) ? parseCurve(curve) : curve).run({
+		Line(a, b)			{
+			if (crossesRay(q, a, b))
+				w += b.y > a.y ? 1 : -1;
+		},
+		Bezier2(a, b, c)	{ w += bezierWinding(q, new bezier2(a, b, c)); },
+		Bezier3(a, b, c, d)	{ w += bezierWinding(q, new bezier3(a, b, c, d)); },
+		Arc(a, b, c, d)		{ w += ArcParams.make2off(a, b, c, d).ArcShape(a, d).winding(q); },
+		Arc3(a, b, c)		{ w += ArcParams.make1off(a, b, c).ArcShape(a, c).winding(q); },
+	});
+	return w;
+}
+
+
+export function curveSupport(source: CurveSource, dir: float2): number {
+	let dmin	= 1e9;
+
+	const along = (p: float2) => float2(dir.dot(p), dir.cross(p));
+
+	source.run({
+		Line(a, b) 			{
+			const line = new line2(a, b);
+			dmin = Math.min(dmin, line.support(dir));
+		},
+		Bezier2(a, b, c) 		{
+			//so dir becomes [1,0]
+			const bez = new bezier2(along(a), along(b), along(c));
+			const roots	= bez.spline().map(c => c.y).realRoots();
+			if (roots.length)
+				dmin = Math.min(dmin, roots[0]);
+		},
+		Bezier3(a, b, c, d)	{
+			//so dir becomes [1,0]
+			const bez = new bezier3(along(a), along(b), along(c), along(d));
+			const roots	= bez.spline().map(c => c.y).realRoots();
+			if (roots.length)
+				dmin = Math.min(dmin, roots[0]);
+		},
+		Arc(a, b, c, d) 		{
+			//so dir becomes [1,0]
+			const ap = ArcParams.make2off(a, b, c, d).ArcShape(a, d);
+			dmin = Math.min(dmin, ap.support(dir));
+		},
+		Arc3(a, b, c) 			{
+			const ap = ArcParams.make1off(a, b, c).ArcShape(a, c);
+			dmin = Math.min(dmin, ap.support(dir));
+		}
+	});
+	return dmin;
 }
 
 //-----------------------------------------------------------------------------

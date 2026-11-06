@@ -13,15 +13,20 @@
 			"browser": "./dist/browser.js",
 			"default": "./dist/index.js"
 		},
-		"./browser": "./dist/browser.js"
+		"./browser": "./dist/browser.js",
+		"./curves": {
+			"types": "./dist/curves.d.ts",
+			"browser": "./esm/curves.js",
+			"default": "./dist/curves.js"
+		}
 	},
 	"files": [
 		"dist/**/*.{js,d.ts}",
+		"esm/**/*.{js,d.ts}",
 		"README.md"
 	],
 	"scripts": {
 		"build": "tsc -p ./",
-		"build:browser": "esbuild src/browser.ts --bundle --minify --platform=browser --format=esm --target=es2022 --sourcemap --outfile=dist/browser.mjs",
 		"serve:test": "node test/serve.js",
 		"watch": "tsc -watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",
