@@ -454,11 +454,10 @@ export class name extends bin.ReadClass({
 		nameID:			asV(u16, ID),			//Name identifier
 		length:			u16,						//Name string length in bytes
 		offset:			u16,						//Name string offset in bytes from stringOffset.
-		// three hops, not two: readn() (bin.Array's element loop) pushes the array itself as an intermediate .obj
-		// frame around each record, so from within a record .obj is the record, .obj.obj is the names array, and
-		// .obj.obj.obj is the outer name table that actually has stringOffset
+		// two out, not one: readn() (bin.Array's element loop) holds each record in the names array, which the name table
+		// (with stringOffset) holds
 		name: bin.Offset(s =>
-			s.obj.obj.obj.stringOffset + s.obj.offset, bin.Switch(s => s.obj.platformID, {
+			s.parent(2).stringOffset + s.obj.offset, bin.Switch(s => s.obj.platformID, {
 			[PLATFORM.MACINTOSH]: bin.String(
 				s => s.obj.length),
 			[PLATFORM.WINDOWS]: bin.Switch(s =>
@@ -1289,7 +1288,7 @@ const EBLC_SubTable = {
 	lastGlyphIndex: 	u16,
 	sub: 	as<EBLCLookup>(bin.Offset(u32, bin.Switch(u16, {
 		1: class extends bin.Extend(EBLCLookup, {
-			offsets:			bin.Array(s => s.obj.obj.lastGlyphIndex - s.obj.obj.firstGlyphIndex + 2, u32)
+			offsets:			bin.Array(s => s.parent().lastGlyphIndex - s.parent().firstGlyphIndex + 2, u32)
 		}) {
 			getData(data: Uint8Array, id: number): any {
 				return {data: data.subarray(this.offsets[id], this.offsets[id + 1])};
@@ -1304,7 +1303,7 @@ const EBLC_SubTable = {
 			}
 		},
 		3: class extends bin.Extend(EBLCLookup, {
-			offsets:			bin.Array(s => s.obj.obj.lastGlyphIndex - s.obj.obj.firstGlyphIndex + 2, u16)
+			offsets:			bin.Array(s => s.parent().lastGlyphIndex - s.parent().firstGlyphIndex + 2, u16)
 		}) {
 			getData(data: Uint8Array, id: number): any {
 				return {data: data.subarray(this.offsets[id], this.offsets[id + 1])};
