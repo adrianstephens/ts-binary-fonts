@@ -57,14 +57,24 @@ export function transformCurve<T extends number>(curve: curveVertex<T>[] | undef
 	return mapCurve(curve, p => transform.mulPos(p));
 }
 
+/** Each contour of the curve turned round, in place: a closed one begins where it did, and an open one (ending ON_END) begins at what
+ *  was its end. (The flags go with the points but for an open contour's ends, which are swapped.) */
 export function reverseCurve(curve: curveVertex[]) {
 	for (let i = 0, e = curve.length; i != e;) {
+		const begin = i;
 		let	z = ++i;
 		while (z != e && curve[z].flags != ON_BEGIN)
 			++z;
 
+		const open = curve[z - 1].flags === ON_END;
+		if (open)
+			i = begin;
 		for (let j = z; i < --j; i++)
 			[curve[i], curve[j]] = [curve[j], curve[i]];
+		if (open && z - begin > 1) {
+			curve[begin].flags	= ON_BEGIN;
+			curve[z - 1].flags	= ON_END;
+		}
 		i = z;
 	}
 }
@@ -258,21 +268,20 @@ export class ArcShape {
 		}
 		turns.sort((a, b) => a - b);
 		const	ts		= [0, ...turns, 1];
+		// y is r cos(angle - base) + z.y, so it is p.y at base ± off: of those, the one in the piece being crossed
+		const	r		= Math.hypot(this.frame.x.y, this.frame.y.y);
+		const	off		= Math.acos(Math.max(-1, Math.min(1, (p.y - this.frame.z.y) / r)));
+		const	at		= [base + off, base - off].flatMap(angle => {
+			const	t	= ((((angle - this.theta0) * Math.sign(this.sweep)) % tau + tau) % tau) / sweep;
+			return [t, t - tau / sweep];
+		});
 		let		w		= 0;
 		for (let k = 1; k < ts.length; k++) {
 			const	y0	= this.evaluate(ts[k - 1]).y - p.y, y1 = this.evaluate(ts[k]).y - p.y;
 			if ((y0 <= 0) !== (y1 > 0))
 				continue;
-			// monotone in y between the turns, so bisection finds its one crossing
-			let		lo	= ts[k - 1], hi = ts[k];
-			for (let i = 0; i < 40; i++) {
-				const	m	= (lo + hi) / 2;
-				if ((this.evaluate(m).y - p.y <= 0) === (y0 <= 0))
-					lo = m;
-				else
-					hi = m;
-			}
-			if (this.evaluate((lo + hi) / 2).x > p.x)
+			const	lo	= ts[k - 1], hi = ts[k], outside = (t: number) => Math.max(lo - t, t - hi, 0);
+			if (this.evaluate(at.reduce((best, t) => outside(t) < outside(best) ? t : best)).x > p.x)
 				w += y1 > y0 ? 1 : -1;
 		}
 		return w;
@@ -1158,7 +1167,7 @@ export function curveDistance(p: float2, curve: bezier2Curve): number {
 // the signed number of times a ray from p towards +x crosses a quadratic or cubic bezier. Each piece between two
 // y-turning points crosses at most once, and is judged by the same half-open rule as crossesRay, so a crossing at a
 // vertex two segments share falls to the one that starts there, and a tangency or a spike contributes nothing
-function bezierWinding(p: float2, bez: bezier2<float2> | bezier3<float2>) {
+export function bezierWinding(p: float2, bez: bezier2<float2> | bezier3<float2>) {
 	const	s		= bez.spline().sub(p);
 	const	x		= s.map(c => c.x), y = s.map(c => c.y);
 	const	turns	= [0, ...y.deriv().realRoots().filter(t => t > 1e-9 && t < 1 - 1e-9).sort((a, b) => a - b), 1];

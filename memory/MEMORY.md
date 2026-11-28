@@ -1,0 +1,4 @@
+- [CFF writing](cff-writing.md) — charstring encoder, table writer, hint masks, width splice; reader bugs fixed 2026-11-21; fontTools/OTS instruments in assistant/; gaps
+- [Adding glyphs](adding-glyphs.md) — addGlyph/mapCharacter, cmap/post writers (2026-11-24); verified with fontTools + OTS; refused cases
+- [Boolean on arcs](boolean-arcs.md) — curveBoolean fixes for unions of many arc hulls (same-circle overlap, tangent ends, slivers, speed); build arcs with circleArcSegment
+- [Glyph strokes](glyph-strokes.md) — strokes.ts glyphStrokes (medial axis of a glyph for the stroke model): winding-sampled outline not curveBoolean, Python parity, prune-order differences

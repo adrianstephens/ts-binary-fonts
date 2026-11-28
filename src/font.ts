@@ -4,7 +4,7 @@ import { float2, float2x3 } from '@isopodlabs/maths/vector';
 import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2, bezier2Curve, parseCurve, transformCurve} from './curves.js';
 import { makeSVG, makeSVGPath, SVGlayers, extractGlyphElement, mergeGlyphSVG } from './svg.js';
 
-import {CFF} from "./cff.js";
+import {CFF, type Hints, type HintZones} from "./cff.js";
 import {CPAL, COLR} from "./colr.js";
 
 // A component of a composite glyph. Only what the matrix cannot say is kept as flags; how its arguments are sized and
@@ -25,6 +25,7 @@ export interface Glyph {
 	refs?:			GlyphRef[];
 	instructions?:	Uint8Array;
 	overlap?:		boolean;		// its contours (or components) may overlap, so a renderer should not assume they do not
+	hints?:			Hints;			// a CFF glyph's stems
 };
 
 export interface GlyphImage {
@@ -677,6 +678,135 @@ const cmap = {
 		}))),
 	})
 };
+
+// cmap format 4 of the characters (all in the BMP): a run of consecutive characters whose glyphs follow them is a segment of its own
+// (from four on), the rest of a run of characters is a segment that lists its glyphs
+function cmapFormat4(pairs: [number, number][]) {
+	const	segs: {start: number, glyphs: number[], delta: boolean}[] = [];
+	const	put = (start: number, glyphs: number[], delta: boolean) => {
+		const	last = segs.at(-1);
+		if (last && !delta && !last.delta && last.start + last.glyphs.length === start)
+			last.glyphs.push(...glyphs);
+		else
+			segs.push({start, glyphs, delta});
+	};
+	for (let i = 0; i < pairs.length;) {
+		let		j = i + 1;
+		while (j < pairs.length && pairs[j][0] === pairs[j - 1][0] + 1 && pairs[j][1] - pairs[j][0] === pairs[i][1] - pairs[i][0])
+			j++;
+		put(pairs[i][0], pairs.slice(i, j).map(p => p[1]), j - i >= 4);
+		i = j;
+	}
+	segs.push({start: 0xffff, glyphs: [0], delta: true});
+
+	const	n		= segs.length, entry = Math.floor(Math.log2(n)), range = 2 << entry;
+	let		listed	= 0;
+	const	offsets	= segs.map((sg, i) => {
+		if (sg.delta)
+			return 0;
+		const	o = (n - i + listed) * 2;
+		listed += sg.glyphs.length;
+		return o;
+	});
+	const	s = new bin.growingStream();
+	bin.writen(s, u16, [4, 16 + n * 8 + listed * 2, 0, n * 2, range, entry, n * 2 - range]);
+	bin.writen(s, u16, segs.map(sg => sg.start + sg.glyphs.length - 1));
+	bin.write(s, u16, 0);
+	bin.writen(s, u16, segs.map(sg => sg.start));
+	bin.writen(s, u16, segs.map(sg => sg.delta ? (sg.glyphs[0] - sg.start) & 0xffff : 0));
+	bin.writen(s, u16, offsets);
+	bin.writen(s, u16, segs.flatMap(sg => sg.delta ? [] : sg.glyphs));
+	const	out = s.terminate();
+	if (out.length > 0xffff)
+		throw new Error('too many characters for a cmap format 4 subtable');
+	return out;
+}
+
+// cmap format 12 of the characters: runs where both characters and glyphs go up by one
+function cmapFormat12(pairs: [number, number][]) {
+	const	groups: [number, number, number][] = [];
+	for (const [c, g] of pairs) {
+		const	last = groups.at(-1);
+		if (last && last[1] + 1 === c && last[2] + c - last[0] === g)
+			last[1] = c;
+		else
+			groups.push([c, c, g]);
+	}
+	const	s = new bin.growingStream();
+	bin.writen(s, u16, [12, 0]);
+	bin.writen(s, u32, [16 + groups.length * 12, 0, groups.length, ...groups.flat()]);
+	return s.terminate();
+}
+
+// A cmap of a mapping (sparse: glyph by character): format 4 as Unicode BMP (0/3, 3/1), format 12 as well where there are characters
+// beyond it (0/4, 3/10), and the variation sequences (0/5) of the table it replaces, which are by glyph and so unchanged.
+function writeCmap(map: number[], old?: Uint8Array) {
+	const	pairs	= Object.entries(map).map(([c, g]) => [+c, g] as [number, number]).filter(([c, g]) => g && c !== 0xffff).sort((a, b) => a[0] - b[0]);
+	const	beyond	= pairs.some(([c]) => c > 0xffff);
+	const	bmp		= cmapFormat4(pairs.filter(([c]) => c <= 0xffff));
+	const	full	= beyond ? cmapFormat12(pairs) : undefined;
+
+	const	view	= old && new DataView(old.buffer, old.byteOffset, old.byteLength);
+	const	uvs		= view && Array.from({length: view.getUint16(2)}, (_, i) => 4 + i * 8)
+		.filter(r => view.getUint16(r) === PLATFORM.UNICODE && view.getUint16(r + 2) === ENCODING.UNI_variation)
+		.map(r => view.getUint32(r + 4)).map(o => old.subarray(o, o + view.getUint32(o + 2)))[0];
+
+	const	records: [number, number, Uint8Array][] = [
+		[PLATFORM.UNICODE, ENCODING.UNI_2_bmp, bmp],
+		...(full ? [[PLATFORM.UNICODE, ENCODING.UNI_2_full, full] as [number, number, Uint8Array]] : []),
+		...(uvs ? [[PLATFORM.UNICODE, ENCODING.UNI_variation, uvs] as [number, number, Uint8Array]] : []),
+		[PLATFORM.WINDOWS, ENCODING.WIN_UCS2, bmp],
+		...(full ? [[PLATFORM.WINDOWS, ENCODING.WIN_UCS4, full] as [number, number, Uint8Array]] : []),
+	];
+	// a subtable two records share is written once
+	const	at		= new Map<Uint8Array, number>();
+	let		size	= 4 + records.length * 8;
+	for (const [, , data] of records) {
+		if (!at.has(data)) {
+			at.set(data, size);
+			size += data.length;
+		}
+	}
+	const	s = new bin.growingStream();
+	bin.writen(s, u16, [0, records.length]);
+	for (const [platform, encoding, data] of records) {
+		bin.writen(s, u16, [platform, encoding]);
+		bin.write(s, u32, at.get(data)!);
+	}
+	for (const data of at.keys())
+		s.write_view(data);
+	return s.terminate();
+}
+
+// post with names for `names`, glyphs added after the `count` it names: version 2 gets them, version 1 (the 258 standard Macintosh names)
+// becomes version 2 to hold them, and version 3 names no glyphs
+function postWithNames(post: Uint8Array, count: number, names: string[]) {
+	const	view	= new DataView(post.buffer, post.byteOffset, post.byteLength);
+	const	version	= view.getUint32(0);
+	if (version === 0x00030000)
+		return post;
+	if (version !== 0x00010000 && version !== 0x00020000)
+		throw new Error(`glyphs cannot be named in a post table of version ${(version / 0x10000).toString(16)}`);
+
+	const	v2		= version === 0x00020000;
+	const	index	= v2 ? Array.from({length: count}, (_, i) => view.getUint16(34 + i * 2)) : Array.from({length: count}, (_, i) => i);
+	const	strings	= v2 ? post.subarray(34 + count * 2) : new Uint8Array(0);
+	let		own		= 0;
+	for (let o = 0; o < strings.length; o += strings[o] + 1)
+		own++;
+	const	s = new bin.growingStream();
+	s.write_view(post.subarray(0, 32));
+	bin.writen(s, u16, [count + names.length, ...index, ...names.map((_, i) => 258 + own + i)]);
+	s.write_view(strings);
+	for (const name of names) {
+		const	bytes = bin.text.encode(name, 'latin1');
+		bin.write(s, u8, bytes.length);
+		s.write_view(bytes);
+	}
+	const	out = s.terminate();
+	new DataView(out.buffer, out.byteOffset).setUint32(0, 0x00020000);
+	return out;
+}
 
 //-----------------------------------------------------------------------------
 //	gasp	Grid-fitting and Scan-conversion Procedure Table	(mostly TTF)
@@ -2165,6 +2295,9 @@ export class Font extends makeClass<{
 	modified	= new Set<string>();
 	// what has been done to each edited glyph, for the maxima the tables that summarise the glyphs must cover
 	edits		= new Map<number, {min: {x: number, y: number}, max: {x: number, y: number}, points: number, contours: number, components?: number}>();
+	// the names (for post) of the glyphs added after those the font was read with, and the characters given glyphs since
+	added		= [] as string[];
+	characters	= new Map<number, number>();
 
 	// A table's reader applied to bytes that need not be the font's own, and its writer.
 	decodeTable<K extends keyof typeof tableReaders>(tag: K, data: Uint8Array): bin.ReadType<typeof tableReaders[K]> {
@@ -2188,7 +2321,7 @@ export class Font extends makeClass<{
 	}
 
 	numGlyphs() {
-		return this.maxp?.numGlyphs ?? this.glyphdata?.length ?? this.COLR?.v1?.baseGlyphs.length ?? this.cached.length ?? 0;
+		return (this.maxp?.numGlyphs ?? this.glyphdata?.length ?? this.COLR?.v1?.baseGlyphs.length ?? this.cached.length ?? 0) + this.added.length;
 	}
 
 	getGlyph(id: number): Glyph | undefined {
@@ -2225,25 +2358,35 @@ export class Font extends makeClass<{
 	}
 
 	getGlyphMapping() {
-		if (this.cmap) {
-			//let uvs_table;
-	
-			//score the tables to favour UNICODE_FULL
-			const	i = argmin(this.cmap.tables, i => {
-				switch (i.platform) {
-					case PLATFORM.UNICODE:
-						//if (i.encoding == ENCODING.UNI_variation)
-						//	uvs_table = i;
-						return  Math.abs(i.encoding - ENCODING.UNI_full);
-					case PLATFORM.WINDOWS:
-						return i.encoding == ENCODING.WIN_UCS4 ? 1 : i.encoding == ENCODING.WIN_UCS2 ? 2 : 3;
-					default:
-						return 4;
-				}
-			});
-			
-			return this.cmap.tables[i].data.map();
-		}
+		const map = this.cmapMapping();
+		if (!this.characters.size)
+			return map;
+		const out = map?.slice() ?? [];
+		for (const [c, id] of this.characters)
+			out[c] = id;
+		return out;
+	}
+
+	private cmapMapping() {
+		return this.cmapTable()?.data.map();
+	}
+
+	// the cmap subtable characters are read by: full Unicode, then the BMP, then the deprecated Unicode encodings, then anything else; Mac (and other)
+	// tables only when there is no Unicode one (a Mac Roman table read by Unicode code points swaps Latin-1 for Mac Roman: ó came out as Û)
+	private cmapTable() {
+		const rank = (t: {platform: number, encoding: number}) => {
+			switch (t.platform) {
+				case PLATFORM.UNICODE:
+					return t.encoding == ENCODING.UNI_variation ? Infinity		//(format 14: variation sequences, not a character map)
+						: t.encoding == ENCODING.UNI_full || t.encoding == ENCODING.UNI_2_full ? 0 : t.encoding == ENCODING.UNI_2_bmp ? 1 : 2;
+				case PLATFORM.WINDOWS:
+					return t.encoding == ENCODING.WIN_UCS4 ? 0 : t.encoding == ENCODING.WIN_UCS2 ? 1 : 3;
+				default:
+					return 4;
+			}
+		};
+		const tables = this.cmap?.tables;
+		return tables?.length ? tables[argmin(tables, rank)] : undefined;
 	}
 
 	getGlyphImage(id: number, ppem: number): GlyphImage | undefined {
@@ -2373,6 +2516,43 @@ export class Font extends makeClass<{
 		return new Uint8Array(0);
 	}
 
+	// A new glyph after the last, of TrueType outline `curve` and `advance`, named `name` where post names glyphs; returns its id.
+	addGlyph(curve: curveVertex[], advance: number, name = `glyph${this.numGlyphs()}`) {
+		const h = this.hmtx;
+		if (!this.glyphdata || !h)
+			throw new Error('glyphs can be added only to a font with TrueType outlines and horizontal metrics (see convertToTrueType)');
+		const per = ['gvar', 'HVAR', 'vmtx', 'VORG'].filter(tag => this.rawTables.has(tag));
+		if (per.length)
+			throw new Error(`glyphs cannot be added yet to a font with ${per.join(', ')} (tables with an entry per glyph)`);
+		// glyphs past the long metrics take the last advance, so a glyph with its own makes them all long
+		const last = h.metrics[h.metrics.length - 1].advance;
+		h.metrics.push(...h.bearing.map(bearing => ({advance: last, bearing})), {advance: 0, bearing: 0});
+		h.bearing = [];
+		this.glyphdata.push(new Uint8Array(0));
+		this.added.push(name);
+		const id = this.glyphdata.length - 1;
+		this.setGlyph(id, {curve});
+		this.setAdvance(id, advance);
+		return id;
+	}
+
+	// Character `code` drawn by glyph `id` (0 for none).
+	mapCharacter(code: number, id: number) {
+		const table = this.cmapTable();
+		if (table && table.platform !== PLATFORM.UNICODE && !(table.platform === PLATFORM.WINDOWS && (table.encoding === ENCODING.WIN_UCS2 || table.encoding === ENCODING.WIN_UCS4)))
+			throw new Error(`the font's characters are not Unicode (cmap ${table.platform}/${table.encoding}), and a cmap is written only as Unicode`);
+		const before	= this.characters.get(code);
+		const set		= (glyph: number | undefined) => {
+			if (glyph === undefined)
+				this.characters.delete(code);
+			else
+				this.characters.set(code, glyph);
+			this.modified.add('cmap');
+		};
+		set(id);
+		return {undo: () => set(before), redo: () => set(id)};
+	}
+
 	setAdvance(id: number, advance: number) {
 		const h = this.hmtx;
 		if (!h)
@@ -2384,18 +2564,50 @@ export class Font extends makeClass<{
 			throw new Error(`glyph ${id} has no advance of its own: it takes the last one in hmtx`);
 		h.metrics[id].advance = advance;
 		this.modified.add('hmtx');
+		// (a CFF glyph gives its width too, which should agree)
+		const cff = this.cffOutlines();
+		if (cff) {
+			cff.charstrings[id] = cff.withWidth(id, advance);
+			this.modified.add('CFF ');
+		}
 	}
 
-		// Replaces a glyph with `glyph`, as getGlyph gives one (so a glyph from getGlyph can be changed and put back): its
+	// the CFF table, if the font's outlines are its
+	private cffOutlines() {
+		return this.glyphdata ? undefined : this['CFF '];
+	}
+
+	// The alignment zones and standard stems that glyph `id` of a font with CFF outlines is hinted with (those of the private dictionary
+	// it is drawn with), and those replaced.
+	hintZones(id: number) {
+		return this.cffOutlines()?.zones(id);
+	}
+	setHintZones(id: number, zones: HintZones) {
+		const cff = this.cffOutlines();
+		if (!cff)
+			throw new Error('only a font with CFF outlines has hint zones');
+		const before = cff.zones(id);
+		const set = (z: HintZones) => {
+			cff.setZones(id, z);
+			this.modified.add('CFF ');
+		};
+		set(zones);
+		return {undo: () => set(before), redo: () => set(zones)};
+	}
+
+	// Replaces a glyph with `glyph`, as getGlyph gives one (so a glyph from getGlyph can be changed and put back): its
 	// outline from `curve`, or if it has `refs` a composite of them, with the bounding box it was given or else that of
-	// what they make. Its hinting instructions are dropped. The glyph's left side bearing follows its new extent; its
-	// advance is left alone (see setAdvance). Only the glyphs of a font with TrueType outlines can be written.
-	setGlyph(id: number, glyph: Partial<Pick<Glyph, 'curve' | 'refs' | 'min' | 'max' | 'overlap'>>) {
-		const glyphs = this.glyphdata;
+	// what they make. Its hinting is dropped, but for a CFF glyph's stems, which are its `hints`. The glyph's left side bearing
+	// follows its new extent; its advance is left alone (see setAdvance). A glyph of CFF outlines cannot be a composite.
+	setGlyph(id: number, glyph: Partial<Pick<Glyph, 'curve' | 'refs' | 'min' | 'max' | 'overlap' | 'hints'>>) {
+		const cff		= this.cffOutlines();
+		const glyphs	= this.glyphdata ?? cff?.charstrings;
 		if (!glyphs)
-			throw new Error('only a font with TrueType outlines (glyf) can have its glyphs written');
+			throw new Error('only a font with TrueType (glyf) or CFF outlines can have its glyphs written');
 		if (!Number.isInteger(id) || id < 0 || id >= glyphs.length)
 			throw new RangeError(`no glyph ${id}`);
+		if (cff && glyph.refs?.length)
+			throw new Error('a glyph of CFF outlines cannot be a composite');
 
 		const h = this.hmtx;
 
@@ -2412,22 +2624,37 @@ export class Font extends makeClass<{
 			bearing:	h ? (id < h.metrics.length ? h.metrics[id].bearing : h.bearing[id - h.metrics.length]) : undefined
 		};
 		
-		let {min, max} = glyph;
-		if (glyph.refs?.length && (!min || !max)) {
-			const all = glyph.refs.flatMap(ref => transformCurve(this.getGlyphCurves(ref.glyph), placement(ref)));
-			min = all.length ? float2(Math.min(...all.map(v => v.x)), Math.min(...all.map(v => v.y))) : float2(0, 0);
-			max = all.length ? float2(Math.max(...all.map(v => v.x)), Math.max(...all.map(v => v.y))) : float2(0, 0);
-		}
-		const encoded = new GlyphSerialiser({curve: glyph.curve, refs: glyph.refs, min, max, overlap: glyph.overlap});
+		const after = cff ? cffSnapshot(cff) : glyfSnapshot(this);
 
-		// the left side bearing keeps following the glyph's left edge if it did, as the convention has it (head.flags bit 1),
-		// and is otherwise something the font chose, which is not changed
-		const follows = !before.data || before.data.length < 10 || before.bearing === new DataView(before.data.buffer, before.data.byteOffset).getInt16(2);
-		const after: Snapshot	= {
-			data:		encoded.toBytes(),
-			edit:		{min: encoded.min, max: encoded.max, points: encoded.points, contours: encoded.contours, components: encoded.components},
-			bearing:	before.bearing !== undefined && follows && (encoded.points || encoded.components) ? encoded.min.x : undefined
-		};
+		// (the box of what a charstring draws is read back from it, as it is written at whole units)
+		function cffSnapshot(cff: CFF): Snapshot {
+			const data	= cff.charstring(id, glyph.curve ?? [], h ? h.metrics[Math.min(id, h.metrics.length - 1)].advance : 0, glyph.hints);
+			const drawn	= cff.getGlyph(id, data)!;
+			return {
+				data,
+				edit:		{min: drawn.min, max: drawn.max, points: drawn.curve.length, contours: drawn.curve.filter(v => v.flags === ON_BEGIN).length},
+				bearing:	drawn.curve.length ? drawn.min.x : undefined
+			};
+		}
+
+		function glyfSnapshot(font: Font): Snapshot {
+			let {min, max} = glyph;
+			if (glyph.refs?.length && (!min || !max)) {
+				const all = glyph.refs.flatMap(ref => transformCurve(font.getGlyphCurves(ref.glyph), placement(ref)));
+				min = all.length ? float2(Math.min(...all.map(v => v.x)), Math.min(...all.map(v => v.y))) : float2(0, 0);
+				max = all.length ? float2(Math.max(...all.map(v => v.x)), Math.max(...all.map(v => v.y))) : float2(0, 0);
+			}
+			const encoded = new GlyphSerialiser({curve: glyph.curve, refs: glyph.refs, min, max, overlap: glyph.overlap});
+
+			// the left side bearing keeps following the glyph's left edge if it did, as the convention has it (head.flags bit 1),
+			// and is otherwise something the font chose, which is not changed
+			const follows = !before.data || before.data.length < 10 || before.bearing === new DataView(before.data.buffer, before.data.byteOffset).getInt16(2);
+			return {
+				data:		encoded.toBytes(),
+				edit:		{min: encoded.min, max: encoded.max, points: encoded.points, contours: encoded.contours, components: encoded.components},
+				bearing:	before.bearing !== undefined && follows && (encoded.points || encoded.components) ? encoded.min.x : undefined
+			};
+		}
 
 		const set = (snap: Snapshot) => {
 			glyphs[id] = snap.data;
@@ -2443,7 +2670,7 @@ export class Font extends makeClass<{
 					h.bearing[id - h.metrics.length] = snap.bearing;
 				this.modified.add('hmtx');
 			}
-			this.modified.add('glyf');
+			this.modified.add(cff ? 'CFF ' : 'glyf');
 		};
 		set(after);
 		return {undo: () => set(before), redo: () => set(after) };
@@ -2503,80 +2730,107 @@ export class Font extends makeClass<{
 		};
 		const head = open('head');
 	
-		if (!glyphdata) {
-			// a font whose glyphs were decoded from a form with no glyf of its own (a WOFF2 with the glyf transform) has nothing
-			// to write them from, and a file without them would be silently wrong
-			if (!tables.has('glyf') && !tables.has('CFF ') && !tables.has('CFF2') && (this.cached.length || this.numGlyphs()))
-				throw new Error('this font\'s glyphs were read from a transformed WOFF2 and cannot be written yet');
-	
-		} else {
-			let longLoca	= this.head?.indexToLocFormat === 1;
-			const rebuilt	= this.modified.has('glyf') || !tables.has('glyf');
-	
-			if (rebuilt) {
-				const offsets: number[] = [];
-				let total = 0;
-				for (const g of glyphdata) {
-					offsets.push(total);
-					total += (g.length + 3) & ~3;
-				}
+		let longLoca	= this.head?.indexToLocFormat === 1;
+		const rebuilt	= !!glyphdata && (this.modified.has('glyf') || !tables.has('glyf'));
+
+		// a font whose glyphs were decoded from a form with no glyf of its own (a WOFF2 with the glyf transform) has nothing
+		// to write them from, and a file without them would be silently wrong
+		if (!glyphdata && !tables.has('glyf') && !tables.has('CFF ') && !tables.has('CFF2') && (this.cached.length || this.numGlyphs()))
+			throw new Error('this font\'s glyphs were read from a transformed WOFF2 and cannot be written yet');
+
+		if (glyphdata && rebuilt) {
+			const offsets: number[] = [];
+			let total = 0;
+			for (const g of glyphdata) {
 				offsets.push(total);
-	
-				const glyf = new Uint8Array(total);
-				glyphdata.forEach((g, i) => glyf.set(g, offsets[i]));
-				tables.set('glyf', glyf);
-	
-				longLoca	= total >= 0x20000;
-				const s		= new bin.growingStream();
-				bin.writen(s, longLoca ? u32 : u16, longLoca ? offsets : offsets.map(o => o / 2));
-	
-				tables.set('loca', s.terminate());
+				total += (g.length + 3) & ~3;
 			}
-	
-			if (this.hmtx && (this.modified.has('hmtx') || !tables.has('hmtx')))
-				tables.set('hmtx', saveMetrics(this.hmtx));
-	
-			if (this.modified.size || rebuilt) {
-				// head, hhea and maxp's fields that summarise the glyphs, made to cover the glyphs that have been edited
-				if (head) {
-					const h = head.table;
-					h.indexToLocFormat = longLoca ? 1 : 0;
-					for (const {min, max} of this.edits.values()) {
-						h.min.x = Math.min(h.min.x, min.x);
-						h.min.y = Math.min(h.min.y, min.y);
-						h.max.x = Math.max(h.max.x, max.x);
-						h.max.y = Math.max(h.max.y, max.y);
-					}
-					h.modified = new Date();
-					head.store();
-				}
-	
-				const hhea = open('hhea');
-				if (hhea) {
-					const h = hhea.table;
-					const advance = (id: number) => this.hmtx?.metrics[Math.min(id, this.hmtx.metrics.length - 1)]?.advance ?? 0;
-					for (const [id, {min, max}] of this.edits) {
-						h.advanceMax		= Math.max(h.advanceMax, advance(id));
-						h.minASideBearing	= Math.min(h.minASideBearing, min.x);					// the left side bearing is xMin
-						h.minBSideBearing	= Math.min(h.minBSideBearing, advance(id) - max.x);
-						h.maxExtent			= Math.max(h.maxExtent, max.x);							// lsb + (xMax - xMin)
-					}
-					hhea.store();
-				}
-	
-				const maxp = open('maxp');
-				if (maxp && maxp.table.version >= 0x00010000) {
-					for (const {points, contours, components} of this.edits.values()) {
-						maxp.table.maxPoints	= Math.max(maxp.table.maxPoints, points);
-						maxp.table.maxContours	= Math.max(maxp.table.maxContours, contours);
-						if (components)
-							maxp.table.maxComponentElements = Math.max(maxp.table.maxComponentElements, components);
-					}
-					maxp.store();
-				}
-			}
+			offsets.push(total);
+
+			const glyf = new Uint8Array(total);
+			glyphdata.forEach((g, i) => glyf.set(g, offsets[i]));
+			tables.set('glyf', glyf);
+
+			longLoca	= total >= 0x20000;
+			const s		= new bin.growingStream();
+			bin.writen(s, longLoca ? u32 : u16, longLoca ? offsets : offsets.map(o => o / 2));
+
+			tables.set('loca', s.terminate());
 		}
-	
+
+		if (this.hmtx && (this.modified.has('hmtx') || !tables.has('hmtx')))
+			tables.set('hmtx', saveMetrics(this.hmtx));
+
+		if (this.modified.size || rebuilt) {
+			// head, hhea and maxp's fields that summarise the glyphs, made to cover the glyphs that have been edited
+			if (head) {
+				const h = head.table;
+				if (glyphdata)
+					h.indexToLocFormat = longLoca ? 1 : 0;
+				for (const {min, max} of this.edits.values()) {
+					h.min.x = Math.min(h.min.x, min.x);
+					h.min.y = Math.min(h.min.y, min.y);
+					h.max.x = Math.max(h.max.x, max.x);
+					h.max.y = Math.max(h.max.y, max.y);
+				}
+				h.modified = new Date();
+				head.store();
+			}
+
+			const hhea = open('hhea');
+			if (hhea) {
+				const h = hhea.table, metrics = this.hmtx?.metrics;
+				const advance = (id: number) => metrics?.[Math.min(id, metrics.length - 1)]?.advance ?? 0;
+				if (metrics && this.modified.has('hmtx')) {
+					h.advanceMax		= metrics.reduce((m, x) => Math.max(m, x.advance), 0);
+					h.numOfLongMetrics	= metrics.length;
+				}
+				for (const [id, {min, max}] of this.edits) {
+					h.minASideBearing	= Math.min(h.minASideBearing, min.x);					// the left side bearing is xMin
+					h.minBSideBearing	= Math.min(h.minBSideBearing, advance(id) - max.x);
+					h.maxExtent			= Math.max(h.maxExtent, max.x);							// lsb + (xMax - xMin)
+				}
+				hhea.store();
+			}
+
+			const maxp = open('maxp');
+			if (maxp) {
+				maxp.table.numGlyphs = this.numGlyphs();
+				for (const {points, contours, components} of maxp.table.version >= 0x00010000 ? this.edits.values() : []) {
+					maxp.table.maxPoints	= Math.max(maxp.table.maxPoints, points);
+					maxp.table.maxContours	= Math.max(maxp.table.maxContours, contours);
+					if (components)
+						maxp.table.maxComponentElements = Math.max(maxp.table.maxComponentElements, components);
+				}
+				maxp.store();
+			}
+
+			if (this.modified.has('cmap')) {
+				const map = this.getGlyphMapping()!;
+				tables.set('cmap', writeCmap(map, tables.get('cmap')));
+				const os2 = open('OS/2');
+				if (os2) {
+					const codes = Object.keys(map).map(Number).filter(c => map[c]);
+					os2.table.first_char_index	= Math.min(0xffff, ...codes);
+					os2.table.last_char_index	= Math.min(0xffff, Math.max(...codes));
+					os2.store();
+				}
+			}
+
+			// (hdmx and LTSH have an entry per glyph and are only caches of what hinting gives)
+			if (this.added.length) {
+				const post = tables.get('post');
+				if (post)
+					tables.set('post', postWithNames(post, this.numGlyphs() - this.added.length, this.added));
+				tables.delete('hdmx');
+				tables.delete('LTSH');
+			}
+
+			// (CFF has its own copy of the font's box)
+			if (this.modified.has('CFF '))
+				tables.set('CFF ', this['CFF ']!.toBytes(head?.table));
+		}
+
 		if (this.sbix && this.modified.has('sbix'))
 			tables.set('sbix', this.encodeTable('sbix', this.sbix));
 

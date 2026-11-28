@@ -43,7 +43,7 @@
 	"author": "Adrian Stephens",
 	"license": "MIT",
 	"dependencies": {
-		"@isopodlabs/binary": "^2.0.1",
+		"@isopodlabs/binary": "^3.0.0",
 		"@isopodlabs/maths": "^1.0.0",
 		"@isopodlabs/xml": "^1.2.0"
 	},

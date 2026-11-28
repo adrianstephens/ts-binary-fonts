@@ -60,7 +60,11 @@ if (font instanceof Font) {
 The browser entry configures WOFF and WOFF2 decompression using `DecompressionStream` when available. The default package entry still includes `loadFile`, which is Node-only.
 
 ## Writing
-A font can be edited and written: `font.setGlyph(id, glyph)` replaces a TrueType outline (cubics are converted to quadratics), `font.convertToTrueType()` makes a CFF font editable, and `font.save()`, `await font.saveWOFF()` and `await font.saveWOFF2()` give the file. Tables that were not changed are written byte for byte. A `Glyph` holds an outline (`curve`, each contour beginning on an on-curve point) or a composite (`refs`, each a matrix plus `useMyMetrics`, `roundToGrid`, `scaledOffset` or `match` where it has them), and `overlap`; `setGlyph` takes one back, so a glyph from `getGlyph` can be changed and put back. A font read from a WOFF2 with the glyf transform has its glyph data made from the decoded glyphs, so it can be written like any other; hinting instructions on glyphs are not kept when a glyph is written.
+A font can be edited and written: `font.setGlyph(id, glyph)` replaces a TrueType outline (cubics are converted to quadratics) or a CFF one (quadratics are raised to cubics; coordinates are rounded to whole units), `font.convertToTrueType()` makes a CFF font a TrueType one, and `font.save()`, `await font.saveWOFF()` and `await font.saveWOFF2()` give the file. Tables that were not changed are written byte for byte. A `Glyph` holds an outline (`curve`, each contour beginning on an on-curve point) or a composite (`refs`, each a matrix plus `useMyMetrics`, `roundToGrid`, `scaledOffset` or `match` where it has them), and `overlap`; `setGlyph` takes one back, so a glyph from `getGlyph` can be changed and put back. A font read from a WOFF2 with the glyf transform has its glyph data made from the decoded glyphs, so it can be written like any other; hinting instructions on glyphs are not kept when a glyph is written.
+
+Glyphs and characters can be added: `font.addGlyph(curve, advance, name?)` appends a TrueType glyph and returns its id (its name goes into a version 1 or 2 `post`; fonts with `gvar`, `HVAR`, `vmtx` or `VORG` are refused, as those would need an entry for it; `hdmx` and `LTSH` are dropped), and `font.mapCharacter(code, id)` gives a character a glyph, or none with 0 (returning undo and redo). `getGlyphMapping` includes them. A changed character map is written as Unicode only: format 4 (as 0/3 and 3/1) and, for characters beyond the BMP, format 12 (0/4, 3/10), with the font's variation sequences (0/5) kept; `OS/2`'s first and last character follow it. A font whose characters are not Unicode (a symbol or Mac encoding only) cannot have characters mapped.
+
+A CFF glyph keeps its stem hints: `getGlyph` gives them as `hints` (`{h, v}`, each stem its two edges as a `float2`; a ghost stem is `(e, e - 20)` for a top edge or `(e + 21, e)` for a bottom one), and `setGlyph` writes the `hints` it is given, with hint masks worked out where stems of one direction overlap. `setAdvance` changes a CFF glyph's charstring width too. `font.hintZones(id)` and `font.setHintZones(id, zones)` read and replace the alignment zones and standard stems of the private dictionary a glyph is drawn with (`blues`, `otherBlues`, `stdHW`, `stdVW`, `stemSnapH`, `stemSnapV`), returning undo and redo as `setGlyph` does. A CFF table is written again with its charstrings, private dictionaries and font box as they now are, and everything else as it was read (subroutines kept, offsets in five bytes). Not supported: CFF2 (variable) fonts, and `seac` accented glyphs, which read as empty.
 
 Compression is done by the codecs `@isopodlabs/binary` has configured. The default entry point (node) configures zlib for WOFF and Brotli for WOFF2. The browser entry point configures neither: WOFF uses `CompressionStream` where there is one, and for WOFF2 you supply a Brotli compressor with `configureCompression('brotli', async data => ...)` from `@isopodlabs/binary`.
 
@@ -132,6 +136,7 @@ interface Glyph {
     curve?: curveVertex[];      // a curve or curves
     refs?: glyphRef[];          // references to other glyphs
     instructions?: Uint8Array;  // additional instructions used to define a glyph
+    hints?: {h: float2[], v: float2[]};  // a CFF glyph's stems
 }
 
 // a single glyph in a bitmap font
@@ -182,6 +187,13 @@ The FontGroup holds an array of Fonts read from, say, a TTC file
 - `quadraticCurve(curve: curveVertex[], tol: number): curveVertex[]`
 
     Lowers a curve's cubic segments (as found in CFF glyphs) to quadratics within `tol` font units, TrueType style: consecutive `OFF_BEZ2` controls imply the on-curve point midway between them, so only the cubics' own endpoints are kept on-curve. A curve without cubics is returned unchanged. For a glyph: `{...glyph, curve: glyph.curve && quadraticCurve(glyph.curve, 1)}`.
+
+- `charstring(curve: curveVertex[], width: number | undefined, hints?: Hints): Uint8Array`
+
+    A Type 2 charstring of an outline (lines and cubics, quadratics raised; closed contours), its stems and the hint masks they need; `width` is the operand for the glyph's width (relative to `nominalWidthX`).
+- `outlineExtent(curve: curveVertex[]): float2.extent`
+
+    The box an outline covers: its on-curve points and its curves' extremes, but not its controls.
 
 ### Functions
 - `load(data: Uint8Array): Font | FontGroup | Promise<Font> | undefined`

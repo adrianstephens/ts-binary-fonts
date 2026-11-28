@@ -1,7 +1,7 @@
 
 import * as bin from '@isopodlabs/binary';
-import {curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3} from './curves.js';
-import {float2} from '@isopodlabs/maths/vector';
+import {curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3, parseCurve} from './curves.js';
+import {float2, lerp} from '@isopodlabs/maths/vector';
 
 function as<T>(type: bin.Type) {
 	return bin.as(type, i => i as T);
@@ -37,7 +37,7 @@ class PS_VM {
 	verts:	curveVertex[] = [];
 
 	hstems:		float2[] = [];
-	vstems?:	float2[];
+	vstems?:	float2[];			// (undefined until declared, as a hint mask's operands declare them only then)
 
 	MoveTo(p: float2) {	this.verts.push(curveVertex(p.x, p.y, ON_BEGIN)); }
 	LineTo(p: float2) {	this.verts.push(curveVertex(p.x, p.y, ON_CURVE)); }
@@ -149,29 +149,69 @@ const index = {
 	put(_s: bin._stream) {}
 };
 
+// an INDEX of blocks as bytes
+function indexBytes(blocks: Uint8Array[]) {
+	if (!blocks.length)
+		return new Uint8Array(2);
+	const total	= blocks.reduce((n, b) => n + b.length, 1);
+	const size	= total < 0x100 ? 1 : total < 0x10000 ? 2 : total < 0x1000000 ? 3 : 4;
+	const out	= new Uint8Array(3 + (blocks.length + 1) * size + total - 1);
+	out.set([blocks.length >> 8, blocks.length & 0xff, size]);
+	let at = 1, p = 3 + (blocks.length + 1) * size;
+	blocks.forEach((b, i) => {
+		putOffset(out, 3 + i * size, size, at);
+		out.set(b, p);
+		at	+= b.length;
+		p	+= b.length;
+	});
+	putOffset(out, 3 + blocks.length * size, size, at);
+	return out;
+}
+
+function putOffset(out: Uint8Array, at: number, size: number, value: number) {
+	for (let i = size; i--; value >>>= 8)
+		out[at + i] = value & 0xff;
+}
+
 function readPackedInt(s: bin._stream, b0: number) {
 	return b0 < 247	?  b0 - 139								// 32  < b0 < 246:	bytes:1; range:-107..+107
 		 : b0 < 251	? (b0 - 247) * +256 + u8.get(s) + 108	// 247 < b0 < 250:	bytes:2; range:+108..+1131
 					: (b0 - 251) * -256 - u8.get(s) - 108;	// 251 < b0 < 254:	bytes:2; range:-1131..-108
 }
 
-function writePackedInt(s: bin._stream, t: number) {
-	if (Math.abs(t) <= 107) {
-		u8.put(s, t + 139);
-	} else if (Math.abs(t) <= 1131) {
-		if (t < 0) {
-			u8.put(s, ((-t - 108) >> 8) + 251);
-			u8.put(s, t + 108);
+// the one and two byte forms of an integer, which DICTs and charstrings share; false if it needs more
+function putShortInt(out: number[], t: number) {
+	if (t >= -107 && t <= 107)
+		out.push(t + 139);
+	else if (t >= 108 && t <= 1131)
+		out.push(((t - 108) >> 8) + 247, (t - 108) & 0xff);
+	else if (t <= -108 && t >= -1131)
+		out.push(((-t - 108) >> 8) + 251, (-t - 108) & 0xff);
+	else
+		return false;
+	return true;
+}
+
+// an operand of a DICT: an integer, or a real as BCD
+function putDictNumber(out: number[], t: number) {
+	if (!Number.isInteger(t))
+		writePackedFloat(out, t);
+	else if (!putShortInt(out, t))
+		out.push(...(t <= 32767 && t >= -32768 ? [prop.shortint, (t >> 8) & 0xff, t & 0xff] : longint(t)));
+}
+
+// an offset in a DICT, always five bytes so that a DICT's size does not depend on where things are
+const longint = (t: number) => [prop.longint, (t >>> 24) & 0xff, (t >>> 16) & 0xff, (t >>> 8) & 0xff, t & 0xff];
+
+// an operand of a charstring: an integer, or a 16.16 fixed number
+function putCharstringNumber(out: number[], t: number) {
+	if (!Number.isInteger(t) || !putShortInt(out, t)) {
+		if (Number.isInteger(t) && t <= 32767 && t >= -32768) {
+			out.push(op.shortint, (t >> 8) & 0xff, t & 0xff);
 		} else {
-			u8.put(s, ((t - 108) >> 8) + 247);
-			u8.put(s, t - 108);
+			const f = Math.round(t * 65536);
+			out.push(op.fixed16_16, (f >>> 24) & 0xff, (f >>> 16) & 0xff, (f >>> 8) & 0xff, f & 0xff);
 		}
-	} else if (t <= 32767 && t >= -32768) {
-		u8.put(s, prop.shortint);
-		s16.put(s, t);
-	} else {
-		u8.put(s, prop.longint);
-		s32.put(s, t);
 	}
 }
 
@@ -196,8 +236,8 @@ function readPackedFloat(s: bin._stream) {
 	return parseFloat(str);
 };
 
-function writePackedFloat(s: bin._stream, t: number) {
-	const	str = t.toString();
+function writePackedFloat(out: number[], t: number) {
+	const	str = t.toString().toUpperCase().replace('+', '');
 	const	nibbles: number[] = [];
 	for (let i = 0; i < str.length;) {
 		const c = str[i++];
@@ -211,8 +251,9 @@ function writePackedFloat(s: bin._stream, t: number) {
 	nibbles.push(15);
 	if (nibbles.length % 2)
 		nibbles.push(15);
+	out.push(prop.BCD);
 	for (let i = 0; i < nibbles.length; i += 2)
-		u8.put(s, nibbles[i] * 16 + nibbles[i + 1]);
+		out.push(nibbles[i] * 16 + nibbles[i + 1]);
 }
 
 function is_hex_digit(i: number) {
@@ -350,6 +391,24 @@ class Ops extends Uint8Array {
     [index: number]: op;
 };
 
+// an operator of a charstring with the operands it was given, as a charstring with its subroutines called in place has them
+interface FlatOp {
+	op:		number;
+	args:	number[];
+	mask?:	Uint8Array;
+}
+
+// the operators that clear the stack, the first of which may be given the glyph's width before its own operands
+const CLEARS = new Set<number>([
+	op.hstem, op.vstem, op.hstemhm, op.vstemhm, op.hintmask, op.cntrmask, op.rmoveto, op.hmoveto, op.vmoveto, op.endchar,
+]);
+
+// what a charstring draws with: everything but arithmetic, storage and subroutine calls
+const DRAWS = new Set<number>([
+	...CLEARS, op.rlineto, op.hlineto, op.vlineto, op.rrcurveto, op.rcurveline, op.rlinecurve,
+	op.vvcurveto, op.hhcurveto, op.hvcurveto, op.vhcurveto, op.flex, op.flex1, op.hflex, op.hflex1,
+]);
+
 class CFF_VM extends PS_VM {
 	temps: 		number[]		= [];
 	hintmask?:	Uint8Array;
@@ -357,6 +416,9 @@ class CFF_VM extends PS_VM {
 	cleared		= false;
 	dotsection	= false;
 	width: 		number;
+	ended		= false;
+	flat?:		FlatOp[];					// when set, every operator that is drawn with, with its operands
+	widthOp?:	FlatOp;						// the operator of `flat` that was given the width
 
 	gsubrs: subrs;
 	lsubrs: subrs;
@@ -365,11 +427,10 @@ class CFF_VM extends PS_VM {
 		const	n0	= this.st.length;
 		let		p	= 0;
 		if (!this.cleared && n0 > n) {
-			this.cleared = true;
-			this.width	= this.st[p++];
-			if (this.width < 0)
-				this.width += this.nom_width;
+			this.width		= this.st[p++] + this.nom_width;
+			this.widthOp	= this.flat?.at(-1);
 		}
+		this.cleared = true;
 		const result = this.st.slice(p);
 		this.st.length = 0;
 		return result;
@@ -382,9 +443,15 @@ class CFF_VM extends PS_VM {
 		this.gsubrs	= new subrs(gs ?? []);
 		this.lsubrs	= new subrs(ls ?? []);
 	}
-	
+
 	stemBytes() {
 		return (this.hstems.length + (this.vstems?.length??0) + 7) >> 3;
+	}
+
+	// a hint or counter mask's operands are vertical stems, declared there if they were not before it
+	mask(ins: Ops, i: number) {
+		(this.vstems ??= []).push(...makeStems(this.stclear((this.st.length >> 1) * 2)));
+		return ins.slice(i, i + this.stemBytes());
 	}
 
 	Interpret(ins: Ops) {
@@ -407,21 +474,23 @@ class CFF_VM extends PS_VM {
 		const pt	= (array: number[], i: number) => float2(array[i], array[i + 1]);
 
 		let	v: number;
-		for (let i = 0; i < ins.length;) {
+		for (let i = 0; i < ins.length && !this.ended;) {
 			let	b0 = ins[i++];
-			if (b0 < 0x20) {
+			if (b0 < 0x20 && b0 !== op.shortint) {
 				if (b0 == op.escape)
 					b0 = ins[i++] + 0x20;
+				if (this.flat && DRAWS.has(b0))
+					this.flat.push({op: b0, args: [...this.st]});
 				switch (b0) {
 					// unary math ops
-					case op.not:		set0(~st0);						break;
+					case op.not:		set0(st0 ? 0 : 1);				break;
 					case op.abs:		set0(Math.abs(st0));			break;
 					case op.neg:		set0(-st0);						break;
 					case op.sqrt:		set0(Math.sqrt(st0));			break;
 
 					// logical ops
-					case op.and:		v = pop(); set0(v && st0);		break;
-					case op.or:			v = pop(); set0(v || st0);		break;
+					case op.and:		v = pop(); set0(v && st0 ? 1 : 0);	break;
+					case op.or:			v = pop(); set0(v || st0 ? 1 : 0);	break;
 
 					// binary math ops
 					case op.add:		v = pop(); set0(st0 + v);			break;
@@ -448,35 +517,35 @@ class CFF_VM extends PS_VM {
 					case op.get:		set0(this.temps[Math.floor(st0)]);				break;
 
 					// flow control
-					case op.callsubr:	this.Interpret(this.lsubrs.get(pop())); break;
-					case op.callgsubr:	this.Interpret(this.gsubrs.get(pop()));	break;
+					// (a subroutine leaves the stack changed under this call's cached top)
+					case op.callsubr:	this.Interpret(this.lsubrs.get(pop())); st0 = st(0); break;
+					case op.callgsubr:	this.Interpret(this.gsubrs.get(pop()));	st0 = st(0); break;
 					case op._return:		return;
-					case op.endchar:	this.stclear(0); return;
+					case op.endchar:	this.stclear(this.st.length & ~1); this.ended = true; return;
 
-					// hint ops
+					// hint ops (each operator's stems start from 0)
 					case op.hstemhm:	//|- y dy {dya dyb}*
 					case op.hstem:		//|- y dy {dya dyb}*
-						this.hstems = makeStems(this.stclear((this.st.length >> 1) * 2));
+						this.hstems.push(...makeStems(this.stclear((this.st.length >> 1) * 2)));
 						break;
 					case op.vstemhm:	//|- x dx {dxa dxb}*
 					case op.vstem:		//|- x dx {dxa dxb}*
-						this.vstems = makeStems(this.stclear((this.st.length >> 1) * 2));
+						(this.vstems ??= []).push(...makeStems(this.stclear((this.st.length >> 1) * 2)));
 						break;
 
-					case op.hintmask: {
-						if (!this.vstems)
-							this.vstems = makeStems(this.stclear((this.st.length >> 1) * 2));
-						const bytes = this.stemBytes();
-						this.hintmask = ins.slice(i, i + bytes);
-						i += bytes;
+					case op.hintmask:
+						this.hintmask = this.mask(ins, i);
+						i += this.hintmask.length;
+						if (this.flat)
+							this.flat.at(-1)!.mask = this.hintmask;
 						break;
-					}
 
 					case op.cntrmask: {
-						this.stclear(0);
-						const bytes = this.stemBytes();
-						this.cntrmask.push(ins.slice(i, i + bytes));
-						i += bytes;
+						const mask = this.mask(ins, i);
+						this.cntrmask.push(mask);
+						i += mask.length;
+						if (this.flat)
+							this.flat.at(-1)!.mask = mask;
 						break;
 					}
 
@@ -485,7 +554,7 @@ class CFF_VM extends PS_VM {
 						this.st = [];
 						break;
 
-					// flex path ops
+					// flex path ops (drawn as their two curves; the flex depth is for rasterisers that flatten them)
 					case op.flex:	{	//|- dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 dx6 dy6 fd
 						const s		= this.st;
 						const p1	= this.pt.add(pt(s,0));
@@ -493,27 +562,22 @@ class CFF_VM extends PS_VM {
 						const p3 	= p2.add(pt(s,4));
 						const p4 	= p3.add(pt(s,6));
 						const p5 	= p4.add(pt(s,8));
-						this.pt		= p5.add(pt(s,5));
-						const _fd	= s[12] * 0.01;
+						this.pt		= p5.add(pt(s,10));
 						this.BezierTo(p1, p2, p3);
 						this.BezierTo(p4, p5, this.pt);
 						this.st		= [];
 						break;
 					}
-					case op.flex1:	{	//|- dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6
+					case op.flex1:	{	//|- dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6 (ending level with the start, across the way it went furthest)
 						const s		= this.st;
-						const p1	= this.pt.add(pt(s,0));
+						const p0	= this.pt;
+						const p1	= p0.add(pt(s,0));
 						const p2 	= p1.add(pt(s,2));
 						const p3 	= p2.add(pt(s,4));
 						const p4 	= p3.add(pt(s,6));
 						const p5 	= p4.add(pt(s,8));
-						const d 	= p5.sub(this.pt);
-						this.pt		= p5;
-						if (Math.abs(d.x) > Math.abs(d.y))
-							this.pt.x += s[10];
-						else
-							this.pt.y += s[10];
-						const _fd	= 0.5;
+						const d 	= p5.sub(p0);
+						this.pt		= Math.abs(d.x) > Math.abs(d.y) ? float2(p5.x + s[10], p0.y) : float2(p0.x, p5.y + s[10]);
 						this.BezierTo(p1, p2, p3);
 						this.BezierTo(p4, p5, this.pt);
 						this.st		= [];
@@ -521,15 +585,15 @@ class CFF_VM extends PS_VM {
 					}
 					case op.hflex:	{	//|- dx1 dx2 dy2 dx3 dx4 dx5 dx6
 						const s		= this.st;
-						const p1	= float2(this.pt.x + s[0], this.pt.y);
+						const y0	= this.pt.y;
+						const p1	= float2(this.pt.x + s[0], y0);
 						const p2	= p1.add(pt(s,1));
 						const x3	= p2.x + s[3];
 						const x4	= x3 + s[4];
 						const x5	= x4 + s[5];
-						this.pt		= float2(x5 + s[6], p2.y);
-						const _fd	= 0.5;
+						this.pt		= float2(x5 + s[6], y0);
 						this.BezierTo(p1, p2, float2(x3, p2.y));
-						this.BezierTo(float2(x4, p2.y), float2(x5, p2.y), this.pt);
+						this.BezierTo(float2(x4, p2.y), float2(x5, y0), this.pt);
 						this.st		= [];
 						break;
 					}
@@ -540,8 +604,7 @@ class CFF_VM extends PS_VM {
 						const x3 	= p2.x + s[4];
 						const x4 	= x3 + s[5];
 						const p5 	= float2(x4, p2.y).add(pt(s,6));
-						this.pt 	= float2(p5.x + s[8], p5.y);
-						const _fd	= 0.5;
+						this.pt 	= float2(p5.x + s[8], this.pt.y);
 						this.BezierTo(p1, p2, float2(x3, p2.y));
 						this.BezierTo(float2(x4, p2.y), p5, this.pt);
 						this.st		= [];
@@ -690,27 +753,16 @@ class CFF_VM extends PS_VM {
 
 					// misc ops
 	//				case op.random:	st.push(random); break;;
-					case op.shortint:
-						push((ins[i] << 8) + ins[i + 1]);
-						i += 2;
-						break;
 
 					default:
 						console.log(`bad CFF opcode: 0x${b0.toString(16)}`);
 						break;
 				}
 
-			} else if (b0 == op.fixed16_16) {
-				const hi = (ins[i + 0] << 24 >> 16) + ins[i + 1];		// signed
-				const lo = ins[i + 2] * 256 + ins[i + 3];
-				push(hi + lo / 65536);
-				i += 4;
-
 			} else {
-				push( b0 < 247	?  b0 - 139								// 32  < b0 < 246:	bytes:1; range:-107..+107
-					: b0 < 251	? (b0 - 247) * +256 + ins[i++] + 108	// 247 < b0 < 250:	bytes:2; range:+108..+1131
-								: (b0 - 251) * -256 - ins[i++] - 108	// 251 < b0 < 254:	bytes:2; range:-1131..-108
-				);
+				const [n, next] = charstringNumber(ins, i - 1);
+				push(n);
+				i = next;
 			}
 		}
 	}
@@ -718,13 +770,13 @@ class CFF_VM extends PS_VM {
 
 
 const PropArray	= (v: number[], _cff: CFF) => v;
-const PropDelta	= (v: number[], _cff: CFF) => v;
+const PropDelta	= (v: number[], _cff: CFF) => { let t = 0; return v.map(d => t += d); };
 const PropNumber = (v: number[], _cff: CFF) => v[0];
 const PropString = (v: number[], cff: CFF) => cff.getString(v[0]);
 
 const propTypes = {
 	[prop.FontBBox]:			(v: number[]) => new float2.extent(float2(v[0], v[1]), float2(v[2], v[3])),
-	[prop.Private]:				(v: number[], cff: CFF, buffer: Uint8Array) => new PrivateDictionary(cff, buffer.subarray(v[1]), v[0]),
+	[prop.Private]:				(v: number[], cff: CFF, buffer: Uint8Array) => new PrivateDictionary(cff, buffer.subarray(v[1]), v[0], private_defaults),
 	[prop.version]:				PropString,
 	[prop.Notice]:				PropString,
 	[prop.FullName]:			PropString,
@@ -821,6 +873,8 @@ const private_defaults: dictionary_entries = {
 
 class Dictionary {
 	entries: dictionary_entries = {};
+	operands	= new Map<number, number[]>();		// each operator's operands as they were written, in order, to write the dictionary again
+
 	constructor(cff: CFF, buffer: Uint8Array, block: Uint8Array, entries: dictionary_entries = {}) {
 		Object.assign(this.entries, entries);
 
@@ -837,6 +891,7 @@ class Dictionary {
 						value = u8.get(s) + 0x20;
 						//fall through
 					default:
+						this.operands.set(value, values);
 						this.entries[value] = propTypes[value as PROP] ? propTypes[value as PROP](values, cff, buffer) : values;
 						values = [];
 						continue;
@@ -847,6 +902,32 @@ class Dictionary {
 			values.push(value);
 		}
 		return this;
+	}
+
+	// an operator's operands replaced, with the value that they give it (or the operator taken out, for no operands)
+	set(p: prop, operands: number[] | undefined, value: unknown) {
+		if (operands) {
+			this.operands.set(p, operands);
+			this.entries[p] = value;
+		} else {
+			this.operands.delete(p);
+			delete this.entries[p];
+		}
+	}
+
+	// the dictionary as bytes, with the operands of the operators in `offsets` (which say where things are) instead of its own,
+	// written so that their size does not depend on their values
+	bytes(offsets: Partial<Record<prop, number[]>> = {}) {
+		const out: number[] = [];
+		for (const [p, values] of this.operands) {
+			const at = offsets[p as prop];
+			if (at)
+				at.forEach(v => out.push(...longint(v)));
+			else
+				values.forEach(v => putDictNumber(out, v));
+			out.push(...p >= 0x20 ? [prop.escape, p - 0x20] : [p]);
+		}
+		return Uint8Array.from(out);
 	}
 	//lookup(p: prop) {
 	//	return this.entries[p];
@@ -1144,57 +1225,390 @@ const FDSelect = {
 	}))
 };
 
+// the lengths of the parts of a CFF that are copied as they were, which only their own formats say
+function charsetLength(data: Uint8Array, at: number, glyphs: number) {
+	const format = data[at], wide = format === 2 ? 1 : 0;
+	if (format === 0)
+		return 1 + 2 * (glyphs - 1);
+	let p = at + 1;
+	for (let covered = 1; covered < glyphs; p += 3 + wide)		// (each range covers its first and nLeft more; .notdef is not in one)
+		covered += (wide ? (data[p + 2] << 8) | data[p + 3] : data[p + 2]) + 1;
+	return p - at;
+}
+
+function encodingLength(data: Uint8Array, at: number) {
+	const format = data[at], length = 2 + ((format & 0x7f) === 0 ? data[at + 1] : 2 * data[at + 1]);
+	return format & 0x80 ? length + 1 + 3 * data[at + length] : length;		// (with its supplements)
+}
+
+const fdselectLength = (data: Uint8Array, at: number, glyphs: number) => data[at] === 0 ? 1 + glyphs : 5 + 3 * ((data[at + 1] << 8) | data[at + 2]);
+
+function concat(parts: (Uint8Array | undefined)[]) {
+	const out = new Uint8Array(parts.reduce((n, p) => n + (p?.length ?? 0), 0));
+	parts.reduce((at, p) => {
+		if (p)
+			out.set(p, at);
+		return at + (p?.length ?? 0);
+	}, 0);
+	return out;
+}
+
+// a number of a charstring at `i`, and where what follows it is
+function charstringNumber(ins: Uint8Array, i: number): [number, number] {
+	const b0 = ins[i];
+	return b0 === op.shortint	? [(ins[i + 1] << 24 >> 16) | ins[i + 2], i + 3]
+		: b0 === op.fixed16_16	? [((ins[i + 1] << 24) | (ins[i + 2] << 16) | (ins[i + 3] << 8) | ins[i + 4]) / 65536, i + 5]
+		: b0 < 247				? [b0 - 139, i + 1]
+		: b0 < 251				? [(b0 - 247) * 256 + ins[i + 1] + 108, i + 2]
+		: [-(b0 - 251) * 256 - ins[i + 1] - 108, i + 2];
+}
+
+function operatorBytes(out: number[], code: number) {
+	out.push(...code >= 0x20 ? [op.escape, code - 0x20] : [code]);
+}
+
+const flatBytes = (flat: FlatOp[]) => {
+	const out: number[] = [];
+	for (const f of flat) {
+		f.args.forEach(v => putCharstringNumber(out, v));
+		operatorBytes(out, f.op);
+		out.push(...f.mask ?? []);
+	}
+	return Uint8Array.from(out);
+};
+
+// The stems of a glyph: each the two edges of a stem across y (`h`) or x (`v`), as a charstring has them. A ghost, which hints one edge
+// alone, is a top edge at x with y = x - 20, or a bottom edge at y with x = y + 21.
+export interface Hints {
+	h:	float2[];
+	v:	float2[];
+}
+
+// the edges a stem hints
+export const stemEdges = (s: float2) => s.y - s.x === -20 ? [s.x] : s.y - s.x === -21 ? [s.y] : [s.x, s.y];
+
+// The alignment zones and standard stems of a private dictionary
+export interface HintZones {
+	blues:		float2[];	// BlueValues: (bottom, top) of each, from the lowest, which is the baseline's overshoot
+	otherBlues:	float2[];	// OtherBlues: zones below the baseline (descenders)
+	stdHW?:		number;
+	stdVW?:		number;
+	stemSnapH:	number[];
+	stemSnapV:	number[];
+}
+
+// the t (in 0..1) where a cubic's coordinate turns
+function turns(a: number, b: number, c: number, d: number) {
+	const A = d - a + 3 * (b - c), B = 2 * (a - 2 * b + c), C = b - a;
+	const roots = Math.abs(A) < 1e-12 ? (B ? [-C / B] : []) : (disc => disc < 0 ? [] : [(-B - Math.sqrt(disc)) / (2 * A), (-B + Math.sqrt(disc)) / (2 * A)])(B * B - 4 * A * C);
+	return roots.filter(t => t > 0 && t < 1);
+}
+
+/** The box an outline covers: its on-curve points and the extremes of its curves, but not its controls (the box of a CFF glyph). */
+export function outlineExtent(curve: curveVertex[]) {
+	const ext = new float2.extent;
+	const cubic = (a: float2, b: float2, c: float2, d: float2) => {
+		ext.add(d);
+		for (const t of [...turns(a.x, b.x, c.x, d.x), ...turns(a.y, b.y, c.y, d.y)])
+			ext.add(lerp(lerp(lerp(a, b, t), lerp(b, c, t), t), lerp(lerp(b, c, t), lerp(c, d, t), t), t));
+	};
+	parseCurve(curve).run({
+		Begin(a)			{ ext.add(a); },
+		Line(_a, b)			{ ext.add(b); },
+		Bezier2(a, b, c)	{ cubic(a, lerp(a, b, 2 / 3), lerp(c, b, 2 / 3), c); },
+		Bezier3: cubic,
+	});
+	return ext;
+}
+
+/** A glyph as a Type 2 charstring. Its outline is closed contours of lines and cubics (quadratics are raised) at whole units, the line back to
+ *  each contour's start left implicit. Where stems across the same way overlap, hint masks choose those that each part of the outline uses:
+ *  those an edge of meets the part's end, and every other that does not clash with them. `width` is the operand that gives its width. */
+export function charstring(curve: curveVertex[], width: number | undefined, hints: Hints = {h: [], v: []}): Uint8Array {
+	const parts: {op: number, points: float2[]}[] = [];
+	const round	= (p: float2) => float2(Math.round(p.x), Math.round(p.y));
+	const cubic	= (b: float2, c: float2, d: float2) => parts.push({op: op.rrcurveto, points: [round(b), round(c), round(d)]});
+	let start	= float2(0, 0);
+	parseCurve(curve).run({
+		Begin(a)			{ parts.push({op: op.rmoveto, points: [start = round(a)]}); },
+		Line(_a, b)			{ parts.push({op: op.rlineto, points: [round(b)]}); },
+		Bezier2(a, b, c)	{ cubic(lerp(a, b, 2 / 3), lerp(c, b, 2 / 3), c); },
+		Bezier3(_a, b, c, d){ cubic(b, c, d); },
+		End() {
+			const last = () => parts.at(-1)!;
+			while (last().op === op.rlineto && last().points[0].x === start.x && last().points[0].y === start.y)
+				parts.pop();
+			if (last().op === op.rmoveto)
+				parts.pop();
+		},
+	});
+
+	const low	= (s: float2) => Math.min(s.x, s.y), high = (s: float2) => Math.max(s.x, s.y);
+	const h		= [...hints.h].sort((a, b) => low(a) - low(b)), v = [...hints.v].sort((a, b) => low(a) - low(b));
+	const stems	= [...h.map(s => ({s, y: true})), ...v.map(s => ({s, y: false}))];		// (a mask's bits are in this order)
+	const clash	= (i: number, j: number) => i !== j && stems[i].y === stems[j].y && low(stems[i].s) <= high(stems[j].s) && low(stems[j].s) <= high(stems[i].s);
+	const clashes = (i: number, bits: Set<number>) => [...bits].some(j => clash(i, j));
+	const masked = stems.some((_, i) => stems.some((_, j) => clash(i, j)));
+
+	const masks = new Map<number, Set<number>>();		// (by the part they come before)
+	if (masked) {
+		let bits = new Set<number>();
+		masks.set(0, bits);
+		parts.forEach((part, i) => {
+			const end	= part.points.at(-1)!;
+			const need	= stems.flatMap((st, k) => stemEdges(st.s).includes(st.y ? end.y : end.x) ? [k] : []);
+			if (need.some(k => clashes(k, bits)))
+				masks.set(i, bits = new Set);
+			need.filter(k => !clashes(k, bits)).forEach(k => bits.add(k));
+		});
+		for (const bits of masks.values())
+			stems.forEach((_, k) => clashes(k, bits) || bits.add(k));
+	}
+
+	const out: number[] = [];
+	let args = width === undefined ? [] : [width];
+	const emit = (code: number, values: number[]) => {
+		[...args, ...values].forEach(n => putCharstringNumber(out, n));
+		args = [];
+		operatorBytes(out, code);
+	};
+	// each operator's stems are from 0; 23 to an operator leaves room for the width on the stack's 48
+	const declare = (list: float2[], code: number) => {
+		for (let i = 0; i < list.length; i += 23) {
+			let at = 0;
+			emit(code, list.slice(i, i + 23).flatMap(s => [s.x - at, (at = s.y) - s.x]));
+		}
+	};
+	declare(h, masked ? op.hstemhm : op.hstem);
+	declare(v, masked ? op.vstemhm : op.vstem);
+
+	let pen		= float2(0, 0), shown = '';
+	let pending: {code: number, values: number[]} | undefined;
+	const flush = () => {
+		if (pending)
+			emit(pending.code, pending.values);
+		pending = undefined;
+	};
+	parts.forEach((part, i) => {
+		const bits = masks.get(i);
+		if (bits) {
+			const bytes = Array.from({length: (stems.length + 7) >> 3}, (_, b) => stems.reduce((m, _, k) => k >> 3 === b && bits.has(k) ? m | 0x80 >> (k & 7) : m, 0));
+			if (bytes.join() !== shown) {
+				flush();
+				emit(op.hintmask, []);
+				out.push(...bytes);
+				shown = bytes.join();
+			}
+		}
+		const from	= [pen, ...part.points];
+		const d		= part.points.flatMap((p, k) => [p.x - from[k].x, p.y - from[k].y]);
+		pen			= part.points.at(-1)!;
+		if (part.op === op.rmoveto) {
+			flush();
+			emit(d[1] === 0 ? op.hmoveto : d[0] === 0 ? op.vmoveto : op.rmoveto, d[1] === 0 ? [d[0]] : d[0] === 0 ? [d[1]] : d);
+		} else if (pending?.code === part.op && pending.values.length + d.length <= 48) {
+			pending.values.push(...d);
+		} else {
+			flush();
+			pending = {code: part.op, values: d};
+		}
+	});
+	flush();
+	emit(op.endchar, []);
+	return Uint8Array.from(out);
+}
+
 export class CFF extends bin.Class({
 	h:			header,
-	names:		bin.as(index, blocks => blocks.map(i => bin.text.decode(i))),
+	names:		bin.as(index, blocks => blocks.map(i => bin.text.decode(i, 'latin1'))),
 	indices:	index,
-	strings:	bin.as(index, blocks => blocks.map(i => bin.text.decode(i))),
+	strings:	bin.as(index, blocks => blocks.map(i => bin.text.decode(i, 'latin1'))),
 	gsubrs:		index,
 }) {
-//	static get(file: binary._stream) { return new this(file); }
-	
 	pub_dict:	Dictionary;
-	nominalWidth	= private_defaults[prop.nominalWidthX][0];
 	charset?:	Charset;
+	data:		Uint8Array;			// the table as it was read, which the parts that are not decoded are written again from
 
 	constructor(s: bin._stream) {
 		const buffer	= s.view_at(Uint8Array, s.tell());
 		super(s);
+		this.data		= buffer;
 
 		this.pub_dict = new Dictionary(this, buffer, this.indices[0], dict_top_defaults);
 
 		const e2 = this.pub_dict.lookup(prop.charset);
 		if (e2)
-			this.charset	= new Charset(e2, buffer, this.pub_dict.lookup(prop.CharStrings).length);
+			this.charset	= new Charset(e2, buffer, this.charstrings.length);
+	}
+
+	// each glyph's charstring, which an edit replaces
+	get charstrings(): Uint8Array[] {
+		return this.pub_dict.lookup(prop.CharStrings);
 	}
 
 	getString(sid: number) {
 		return sid < SID_NAMES.length ? SID_NAMES[sid] : this.strings[sid - SID_NAMES.length];
 	}
 
-	getPrivate(id: number) {
-		const fdselect = this.pub_dict.lookup(prop.FDSelect);
-		return fdselect
-			? this.pub_dict.lookup(prop.FDArray)![fdselect.data.get(id)].lookup(prop.Private)
-			: this.pub_dict.lookup(prop.Private);
+	// the private dictionaries: one, or one for each font dictionary of a CID-keyed font
+	privates(): PrivateDictionary[] {
+		const fds: Dictionary[] | undefined = this.pub_dict.lookup(prop.FDArray);
+		return fds ? fds.map(d => d.lookup(prop.Private)) : [this.pub_dict.lookup(prop.Private)];
 	}
 
-	getGlyph(id: number) {
-		const chrstr = this.pub_dict.lookup(prop.CharStrings);
-		const i		= chrstr?.[id];
-		const dict	= this.getPrivate(id);
-		if (i && dict) {
-			const lsubrs	= dict.lookup(prop.Subrs);
-			const vm		= new CFF_VM(this.gsubrs, lsubrs, this.nominalWidth, dict.lookup(prop.defaultWidthX) || 0);
+	getPrivate(id: number) {
+		return this.privates()[this.pub_dict.lookup(prop.FDSelect)?.data.get(id) ?? 0];
+	}
 
-			vm.Interpret(i as Ops);
+	private vm(id: number) {
+		const dict = this.getPrivate(id);
+		return new CFF_VM(this.gsubrs, dict.lookup(prop.Subrs), dict.lookup(prop.nominalWidthX), dict.lookup(prop.defaultWidthX));
+	}
 
-			const bb = this.pub_dict.lookup(prop.FontBBox);
+	// a glyph as `data` (its charstring, unless another is given) draws it
+	getGlyph(id: number, data = this.charstrings[id]) {
+		if (data) {
+			const vm = this.vm(id);
+			vm.Interpret(data as Ops);
+			const ext = outlineExtent(vm.verts);
 			return {
-				min: bb.min,
-				max: bb.max,
-				curve: vm.verts,
+				min:	vm.verts.length ? ext.min : float2(0, 0),
+				max:	vm.verts.length ? ext.max : float2(0, 0),
+				curve:	vm.verts,
+				hints:	{h: vm.hstems, v: vm.vstems ?? []} as Hints,
+				width:	vm.width,
 			};
 		}
+	}
+
+	// the operand that gives glyph `id` an advance of `advance`, or none when that is the default
+	private widthOperand(id: number, advance: number) {
+		const dict = this.getPrivate(id);
+		return advance === dict.lookup(prop.defaultWidthX) ? undefined : advance - dict.lookup(prop.nominalWidthX);
+	}
+
+	// what glyph `id` would be with this outline, these stems and this advance
+	charstring(id: number, curve: curveVertex[], advance: number, hints?: Hints) {
+		return charstring(curve, this.widthOperand(id, advance), hints);
+	}
+
+	// Glyph `id`'s charstring with another advance. The width is the bottom of the stack at the first operator that clears it, so it is
+	// the first of the operands before the first operator when that operator clears the stack or calls a subroutine with operands
+	// left under its number; one put there becomes the width when there was none. Where a subroutine called first pushes it, that
+	// subroutine is called in place, and where something else does, the whole glyph is.
+	withWidth(id: number, advance: number) {
+		const width = this.widthOperand(id, advance), lsubrs = new subrs(this.getPrivate(id).lookup(prop.Subrs) ?? []), gsubrs = new subrs(this.gsubrs);
+		const vm = this.vm(id);
+		vm.flat = [];
+		vm.Interpret(this.charstrings[id] as Ops);
+		const given	= !!vm.widthOp;
+		for (let data = this.charstrings[id];;) {
+			const nums: number[] = [];
+			let i = 0;
+			while (i < data.length && (data[i] >= 32 || data[i] === op.shortint)) {
+				const [n, next] = charstringNumber(data, i);
+				nums.push(n);
+				i = next;
+			}
+			const call = data[i] === op.callsubr ? lsubrs : data[i] === op.callgsubr ? gsubrs : undefined;
+			if (!given || CLEARS.has(data[i]) || (call && nums.length > 1)) {
+				const out: number[] = [];
+				[...width === undefined ? [] : [width], ...nums.slice(given ? 1 : 0)].forEach(n => putCharstringNumber(out, n));
+				return concat([Uint8Array.from(out), data.subarray(i)]);
+			}
+			if (!call)
+				break;
+			// (a subroutine that does not return ends the glyph)
+			const out: number[] = [], sub = call.get(nums.at(-1)!);
+			nums.slice(0, -1).forEach(n => putCharstringNumber(out, n));
+			data = concat(sub.at(-1) === op._return ? [Uint8Array.from(out), sub.subarray(0, -1), data.subarray(i + 1)] : [Uint8Array.from(out), sub]);
+		}
+		vm.widthOp!.args.shift();
+		if (width !== undefined)
+			vm.flat[0].args.unshift(width);
+		return flatBytes(vm.flat);
+	}
+
+	// the alignment zones and standard stems that glyph `id` is hinted with
+	zones(id: number): HintZones {
+		const p = this.getPrivate(id);
+		const pairs = (v: number[] = []) => Array.from({length: v.length >> 1}, (_, i) => float2(v[i * 2], v[i * 2 + 1]));
+		return {
+			blues:		pairs(p.lookup(prop.BlueValues)),
+			otherBlues:	pairs(p.lookup(prop.OtherBlues)),
+			stdHW:		p.lookup(prop.StdHW),
+			stdVW:		p.lookup(prop.StdVW),
+			stemSnapH:	p.lookup(prop.StemSnapH) ?? [],
+			stemSnapV:	p.lookup(prop.StemSnapV) ?? [],
+		};
+	}
+
+	// the zones and standard stems of the private dictionary that glyph `id` is hinted with replaced (zones in order, at most 7 blue and 5 other)
+	setZones(id: number, zones: HintZones) {
+		if (zones.blues.length > 7 || zones.otherBlues.length > 5)
+			throw new RangeError('a private dictionary has at most 7 blue zones and 5 other blue zones');
+		const p		= this.getPrivate(id);
+		const flat	= (z: float2[]) => [...z].sort((a, b) => Math.min(a.x, a.y) - Math.min(b.x, b.y)).flatMap(a => [Math.min(a.x, a.y), Math.max(a.x, a.y)]);
+		const deltas = (q: prop, v: number[]) => p.set(q, v.length ? v.map((x, i) => x - (v[i - 1] ?? 0)) : undefined, v);
+		const one	= (q: prop, v?: number) => p.set(q, v === undefined ? undefined : [v], v);
+		deltas(prop.BlueValues, flat(zones.blues));
+		deltas(prop.OtherBlues, flat(zones.otherBlues));
+		deltas(prop.StemSnapH, [...zones.stemSnapH].sort((a, b) => a - b));
+		deltas(prop.StemSnapV, [...zones.stemSnapV].sort((a, b) => a - b));
+		one(prop.StdHW, zones.stdHW);
+		one(prop.StdVW, zones.stdVW);
+	}
+
+	/** The table as bytes: its charstrings and private dictionaries as they are now, with `bbox` as the font's box if it is given. Everything
+	 *  else is as it was read, though offsets are written in five bytes and numbers in their shortest form. */
+	toBytes(bbox?: {min: float2, max: float2}): Uint8Array {
+		const top = this.pub_dict, data = this.data, glyphs = this.charstrings.length;
+		if (bbox)
+			top.set(prop.FontBBox, [bbox.min.x, bbox.min.y, bbox.max.x, bbox.max.y], new float2.extent(bbox.min, bbox.max));
+
+		// (an offset of 0 to 2 is a predefined charset, and 0 or 1 a predefined encoding)
+		const copied = (p: prop, predefined: number, length: (at: number) => number) => {
+			const at = top.operands.get(p)?.[0];
+			return at !== undefined && at > predefined ? data.subarray(at, at + length(at)) : undefined;
+		};
+		const charset		= copied(prop.charset, 2, at => charsetLength(data, at, glyphs));
+		const encoding		= copied(prop.Encoding, 1, at => encodingLength(data, at));
+		const fdselect		= copied(prop.FDSelect, -1, at => fdselectLength(data, at, glyphs));
+		const charstrings	= indexBytes(this.charstrings);
+		const fds: Dictionary[] | undefined = top.lookup(prop.FDArray);
+
+		// each private dictionary with its subroutines after it, which it says where are from itself
+		const privates = this.privates().map(p => {
+			const subrs: Uint8Array[] | undefined = p.lookup(prop.Subrs);
+			const size = p.bytes(subrs ? {[prop.Subrs]: [0]} : {}).length;
+			return {size, bytes: concat([p.bytes(subrs ? {[prop.Subrs]: [size]} : {}), subrs && indexBytes(subrs)])};
+		});
+
+		// the top dictionary's and font dictionaries' offsets are five bytes each, so their sizes are known before the offsets are
+		const header	= Uint8Array.from([this.h.major_version, this.h.minor_version, 4, 4]);
+		const names		= indexBytes(this.names.map(n => bin.text.encode(n, 'latin1')));
+		const strings	= indexBytes(this.strings.map(n => bin.text.encode(n, 'latin1')));
+		const gsubrs	= indexBytes(this.gsubrs);
+		const offsets = (at: number[] = [0, 0, 0, 0, 0, 0, 0]) => ({
+			...charset	&& {[prop.charset]:		[at[0]]},
+			...encoding	&& {[prop.Encoding]:	[at[1]]},
+			...fdselect	&& {[prop.FDSelect]:	[at[2]]},
+			[prop.CharStrings]:	[at[3]],
+			...fds		? {[prop.FDArray]: [at[4]]} : {[prop.Private]: [privates[0].size, at[5]]},
+		});
+		const fdarray	= (at: number[] = privates.map(() => 0)) => indexBytes(fds!.map((d, i) => d.bytes({[prop.Private]: [privates[i].size, at[i]]})));
+
+		let at = header.length + names.length + indexBytes([top.bytes(offsets())]).length + strings.length + gsubrs.length;
+		const place = (b?: Uint8Array) => (at += b?.length ?? 0) - (b?.length ?? 0);
+		const placed		= [charset, encoding, fdselect, charstrings].map(place);
+		const fdarrayAt		= fds ? place(fdarray()) : 0;
+		const privateAt		= privates.map(p => place(p.bytes));
+
+		return concat([
+			header, names, indexBytes([top.bytes(offsets([...placed, fdarrayAt, privateAt[0]]))]), strings, gsubrs,
+			charset, encoding, fdselect, charstrings,
+			fds && fdarray(privateAt),
+			...privates.map(p => p.bytes),
+		]);
 	}
 }

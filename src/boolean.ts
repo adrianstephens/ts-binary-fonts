@@ -1,6 +1,6 @@
-import { float2, lerp, mid, normalise } from '@isopodlabs/maths/vector';
-import { bezier2, bezier3, bezierClosest, bezierDistanceSq, line2 } from '@isopodlabs/maths/geometry';
-import { ArcParams, ArcShape, CurveSource, CurveSink, curveVertex, parseCurve, curveMaker, curveWinding } from './curves.js';
+import { float2, float2x3, lerp, mid, normalise } from '@isopodlabs/maths/vector';
+import { bezier2, bezier3, bezierClosest, bezierDistanceSq, crossesRay, line2 } from '@isopodlabs/maths/geometry';
+import { ArcParams, ArcShape, CurveSource, CurveSink, curveVertex, parseCurve, curveMaker, bezierWinding } from './curves.js';
 
 //-----------------------------------------------------------------------------
 //	segments
@@ -25,9 +25,24 @@ export const bezier3Segment	= (p0: float2, c1: float2, c2: float2, p1: float2) :
 export function arcSegment(params: ArcParams, p0: float2, p1: float2): ArcSegment {
 	return {kind: SEG.ARC, shape: params.ArcShape(p0, p1)};
 }
+/** An arc of a circle, from angle theta0 round by sweep (anticlockwise if positive), made exactly: an arc made from its
+ *  ends or control points has its circle solved for, which near a half circle is out by 1e-8 of the radius */
+export function circleArcSegment(centre: float2, radius: number, theta0: number, sweep: number): ArcSegment {
+	return {kind: SEG.ARC, shape: new ArcShape(
+		float2x3(float2(radius, 0), float2(0, radius), centre),
+		float2x3(float2(1 / radius, 0), float2(0, 1 / radius), centre.scale(-1 / radius)),
+		theta0, sweep,
+	)};
+}
+
+/** What curveBoolean takes: a path's vertices or any CurveSource, or its segments as they are */
+export type Operand = CurveSource | curveVertex[] | Segment[];
+const isSegments = (source: Operand): source is Segment[] => Array.isArray(source) && source.length > 0 && 'kind' in source[0];
 
 /** A curve or path source as intersection segments, arcs kept as arcs rather than lowered to cubics. */
-export function segmentsFrom(source: CurveSource | curveVertex[]): Segment[] {
+export function segmentsFrom(source: Operand): Segment[] {
+	if (isSegments(source))
+		return source;
 	const	out: Segment[] = [];
 	(Array.isArray(source) ? parseCurve(source) : source).run({
 		Line:		(a, b)			=> out.push(lineSegment(a, b)),
@@ -214,6 +229,9 @@ export function segmentIntersections(a: Segment, b: Segment, options: IntersectO
 	const	tol		= options.tol ?? 1e-9 * scale;
 	if (a.kind === SEG.LINE && b.kind === SEG.LINE)
 		return tidy(lineLine(a, b, tol), a, b, tol);
+	const	arcs	= a.kind === SEG.ARC && b.kind === SEG.ARC ? arcArc(a, b, tol) ?? circleCircle(a, b, tol) : undefined;
+	if (arcs)
+		return tidy([...arcs, ...endsOn(a, b, tol), ...endsOn(b, a, tol).map(swapHit)], a, b, tol);
 
 	// a shared stretch is found before subdivision, which would otherwise explore it as a continuum of crossings. Its
 	// test loosens the caller's tolerance to the coordinates' own scale, since two segments that share their geometry
@@ -222,7 +240,16 @@ export function segmentIntersections(a: Segment, b: Segment, options: IntersectO
 	const	raw: RawHit[] = ov ? [ov] : [];
 	for (const [t0, t1] of ov ? outside(ov.a) : [[0, 1] as [number, number]])
 		raw.push(...pairIntersections(segmentSlice(a, t0, t1), b, tol, options.maxDepth ?? 64).map(h => liftA(h, t0, t1)));
-	return tidy(raw, a, b, tol);
+	return tidy([...raw, ...endsOn(a, b, tol), ...endsOn(b, a, tol).map(swapHit)], a, b, tol);
+}
+
+// where an end of b lies on a: at a tangency (a line touching an arc at its end) the solvers decide by rounding whether
+// there is a hit, and a missed one leaves a with no vertex where b's boundary leaves it
+function endsOn(a: Segment, b: Segment, tol: number): RawHit[] {
+	return ([0, 1] as const).flatMap(t => {
+		const	p	= segmentPoint(b, t);
+		return onSegment(a, p, tol) ? [{a: [closestParamOn(a, p), closestParamOn(a, p)] as [number, number], b: [t, t] as [number, number], point: p}] : [];
+	});
 }
 
 // a hit found on a sub-segment is parameterised by that sub-segment, so its parameters are lifted onto the one it came from
@@ -328,6 +355,56 @@ function lineArc(line: line2, arc: ArcSegment, tol: number): RawHit[] {
 			out.push({a: [uc, uc], b: [t, t], point: line.evaluate(uc)});
 	}
 	return out;
+}
+
+// arcs of one ellipse meet where their angle ranges do, which can be two stretches; sampling misses a short shared stretch
+// and subdivision then finds it as a continuum of hits. Undefined if the ellipses differ
+function arcArc(a: ArcSegment, b: ArcSegment, tol: number): RawHit[] | undefined {
+	const	m		= a.shape.iframe.mulAffine(b.shape.frame);
+	const	radius	= Math.max(a.shape.frame.x.len(), a.shape.frame.y.len()), near = tol / radius;
+	if (Math.abs(m.x.len() - 1) > near || Math.abs(m.y.len() - 1) > near || Math.abs(m.x.dot(m.y)) > near || m.z.len() > near)
+		return undefined;
+	// both as anticlockwise ranges of b's angles in a's unit circle: a starting at sa, b at sa + d
+	const	tau		= 2 * Math.PI;
+	const	turn	= Math.sign(m.x.cross(m.y)), sweepB = turn * b.shape.sweep;
+	const	sa		= a.shape.sweep > 0 ? a.shape.theta0 : a.shape.theta0 + a.shape.sweep, la = Math.abs(a.shape.sweep);
+	const	sb		= Math.atan2(m.x.y, m.x.x) + turn * b.shape.theta0 + Math.min(sweepB, 0), lb = Math.abs(sweepB);
+	const	d		= ((sb - sa) % tau + tau) % tau;
+	const	ta		= (x: number) => a.shape.sweep > 0 ? x / la : 1 - x / la;
+	const	tb		= (y: number) => sweepB > 0 ? y / lb : 1 - y / lb;
+	const	out: RawHit[] = [];
+	for (const off of [d, d - tau]) {
+		const	lo	= Math.max(0, off), hi = Math.min(la, off + lb);
+		if (hi < lo - near)
+			continue;
+		const	ah	= [ta(lo), ta(hi)].sort((p, q) => p - q) as [number, number];
+		const	bh	= [tb(lo - off), tb(hi - off)].sort((p, q) => p - q) as [number, number];
+		out.push({a: ah, b: bh, point: segmentPoint(a, ah[0]), overlap: (hi - lo) * radius > tol});
+	}
+	return out;
+}
+
+// the parameter of a point on an arc, or of the end it is within tol of when rounding puts it just past
+function arcParam(seg: ArcSegment, p: float2, tol: number) {
+	const	t	= seg.shape.param(seg.shape.iframe.mulPos(p).atan2());
+	return t ?? ([0, 1].find(e => segmentPoint(seg, e).sub(p).len() <= tol));
+}
+
+// arcs of two different circles meet where the circles do, at most twice. Undefined unless both are circles
+function circleCircle(a: ArcSegment, b: ArcSegment, tol: number): RawHit[] | undefined {
+	const	circle	= (f: ArcSegment['shape']['frame']) => Math.abs(f.x.len() - f.y.len()) <= 1e-9 * f.x.len() && Math.abs(f.x.dot(f.y)) <= 1e-9 * f.x.lensq();
+	if (!circle(a.shape.frame) || !circle(b.shape.frame))
+		return undefined;
+	const	ca	= a.shape.frame.z, cb = b.shape.frame.z, ra = a.shape.frame.x.len(), rb = b.shape.frame.x.len();
+	const	d	= cb.sub(ca), len = d.len();
+	if (len > ra + rb + tol || len < Math.abs(ra - rb) - tol || len === 0)
+		return [];
+	const	u	= d.scale(1 / len), x = (len * len + ra * ra - rb * rb) / (2 * len), h = Math.sqrt(Math.max(0, ra * ra - x * x));
+	const	at	= ca.add(u.scale(x));
+	return (h <= tol ? [at] : [at.add(u.perp().scale(h)), at.sub(u.perp().scale(h))]).flatMap(p => {
+		const	ta	= arcParam(a, p, tol), tb = arcParam(b, p, tol);
+		return ta === undefined || tb === undefined ? [] : [{a: [ta, ta] as [number, number], b: [tb, tb] as [number, number], point: p}];
+	});
 }
 
 //-----------------------------------------------------------------------------
@@ -527,7 +604,7 @@ export type BoolOp = typeof OP[keyof typeof OP];
 
 export interface BooleanOptions {
 	tol?:	number;		// how far apart points may be and still be one; default 1e-9 of the coordinates' scale
-	eps?:	number;		// how far off an edge the inside test is taken; default a small fraction of the scale
+	eps?:	number;		// how far off an edge the inside test is taken: less than the narrowest gap or spike; default 1e-6 of the scale
 }
 
 // a directed piece of one operand's boundary, from `from` to `to`, with the unit tangent it leaves along
@@ -545,40 +622,39 @@ const inside	= (w0: number, w1: number, op: BoolOp) => {
 	}
 };
 
-function boundsOverlap(a: Segment, b: Segment, tol: number) {
-	return overlaps(segmentBounds(a), segmentBounds(b), tol);
-}
-
-// where each of a path's segments must be cut: its own self-crossings and every crossing with the other path
-function splitParams(segs: Segment[], other: Segment[], tol: number): number[][] {
-	const	out	= segs.map(() => [] as number[]);
-	for (let i = 0; i < segs.length; i++) {
-		for (let j = 0; j < segs.length; j++) {
-			if (j === i || !boundsOverlap(segs[i], segs[j], tol))
-				continue;
-			for (const h of segmentIntersections(segs[i], segs[j], {tol}))
-				out[i].push(h.a[0], h.a[1]);
+// where each segment must be cut: every crossing with any other, of its own path or the other's. Each pair is met once,
+// in order along x, so a segment is passed over by every other that ends before it begins
+function splitParams(segs: Segment[], tol: number): number[][] {
+	const	out		= segs.map(() => [] as number[]);
+	const	bounds	= segs.map(segmentBounds);
+	const	order	= segs.map((_, i) => i).sort((i, j) => bounds[i].min.x - bounds[j].min.x);
+	order.forEach((i, k) => {
+		for (const j of order.slice(k + 1)) {
+			if (bounds[j].min.x > bounds[i].max.x + tol)
+				break;
+			if (overlaps(bounds[i], bounds[j], tol)) {
+				for (const h of segmentIntersections(segs[i], segs[j], {tol})) {
+					out[i].push(h.a[0], h.a[1]);
+					out[j].push(h.b[0], h.b[1]);
+				}
+			}
 		}
-		for (const s of other) {
-			if (!boundsOverlap(segs[i], s, tol))
-				continue;
-			for (const h of segmentIntersections(segs[i], s, {tol}))
-				out[i].push(h.a[0], h.a[1]);
-		}
-	}
+	});
 	return out;
 }
 
 // the pieces between those cuts, each directed the way its own path runs
-function pieces(segs: Segment[], breaks: number[][], path: 0 | 1): Edge[] {
+// (cuts nearer than tol are one: near a tangency two solvers place the same cut that far apart, leaving a sliver between)
+function pieces(segs: Segment[], breaks: number[][], path: 0 | 1, tol: number): Edge[] {
 	const	out: Edge[] = [];
 	const	add	= (piece: Segment) => {
 		if (segmentLength(piece) > EPS)
 			out.push({seg: piece, path, from: segmentPoint(piece, 0), to: segmentPoint(piece, 1), dir: normalise(segmentTangent(piece, 0.5))});
 	};
 	segs.forEach((seg, i) => {
-		const	cuts	= breaks[i].filter(t => t > EPS && t < 1 - EPS).sort((a, b) => a - b)
-			.filter((t, k, all) => k === 0 || t - all[k - 1] > EPS);
+		const	st		= Math.max(EPS, slack(seg, tol));
+		const	cuts	= breaks[i].filter(t => t > st && t < 1 - st).sort((a, b) => a - b)
+			.filter((t, k, all) => k === 0 || t - all[k - 1] > st);
 		let		rest	= seg, done = 0;
 		for (const t of cuts) {
 			const	[first, next]	= segmentSplit(rest, (t - done) / (1 - done));
@@ -596,31 +672,57 @@ const reverseEdge	= (e: Edge): Edge => {
 	return {seg, path: e.path, from: e.to, to: e.from, dir: normalise(segmentTangent(seg, 0.5))};
 };
 
+// as curveWinding, on segments already made: an arc is not made again from its control points for every point asked about,
+// and a segment whose bounds the ray from p towards +x misses is passed over
+function segmentsWinding(p: float2, segs: Segment[], bounds: float2.extent[]): number {
+	const	q	= p.add(float2(0, 1e-12 * (1 + Math.abs(p.x) + Math.abs(p.y))));
+	let		w	= 0;
+	segs.forEach((s, i) => {
+		const	b	= bounds[i];
+		if (q.y < b.min.y || q.y > b.max.y || q.x > b.max.x)
+			return;
+		switch (s.kind) {
+			case SEG.LINE:	w += crossesRay(q, s.shape.p0, s.shape.p1) ? (s.shape.p1.y > s.shape.p0.y ? 1 : -1) : 0; break;
+			case SEG.BEZ2:
+			case SEG.BEZ3:	w += bezierWinding(q, s.shape); break;
+			case SEG.ARC:	w += s.shape.winding(q); break;
+		}
+	});
+	return w;
+}
+
 // an edge survives where the operation's answer differs across it, and is then directed so that the answer is inside on
 // its left: the winding is read a little way off either side, where the non-zero rule is unambiguous
-function selectEdges(edges: Edge[], a: CurveSource | curveVertex[], b: CurveSource | curveVertex[], op: BoolOp, tol: number, scale: number, maxEps?: number): Edge[] {
+function selectEdges(edges: Edge[], a: Segment[], b: Segment[], op: BoolOp, tol: number, scale: number, maxEps?: number): Edge[] {
 	const	out: Edge[] = [];
+	const	boundsA	= a.map(segmentBounds), boundsB = b.map(segmentBounds);
 	for (const e of edges) {
-		const	eps		= Math.max(tol, Math.min(maxEps ?? 1e-4 * scale, 0.25 * segmentLength(e.seg)));
+		const	eps		= Math.max(8 * tol, Math.min(maxEps ?? 1e-6 * scale, 0.25 * segmentLength(e.seg)));
 		const	n		= e.dir.perp();
 		const	m		= segmentPoint(e.seg, 0.5);
 		const	pl		= m.add(n.scale(eps)), pr = m.sub(n.scale(eps));
-		const	left	= inside(curveWinding(pl, a), curveWinding(pl, b), op);
-		const	right	= inside(curveWinding(pr, a), curveWinding(pr, b), op);
+		const	left	= inside(segmentsWinding(pl, a, boundsA), segmentsWinding(pl, b, boundsB), op);
+		const	right	= inside(segmentsWinding(pr, a, boundsA), segmentsWinding(pr, b, boundsB), op);
 		if (left !== right)
 			out.push(left ? e : reverseEdge(e));
 	}
 	return out;
 }
 
-const emit = (sink: CurveSink, seg: Segment) => {
+// an arc that bulges no more than tol from its chord is that line: its control points lie along a chord they are near
+// parallel to, from which the arc cannot be made again
+const emit = (sink: CurveSink, seg: Segment, tol: number) => {
 	switch (seg.kind) {
 		case SEG.LINE:	sink.Line(seg.shape.p0, seg.shape.p1); break;
 		case SEG.BEZ2:	sink.Bezier2(seg.shape.c0, seg.shape.c1, seg.shape.c2); break;
 		case SEG.BEZ3:	sink.Bezier3(seg.shape.c0, seg.shape.c1, seg.shape.c2, seg.shape.c3); break;
 		case SEG.ARC: {
-			const	cp	= seg.shape.controlPoints();
-			sink.Arc(segmentPoint(seg, 0), cp[0], cp[1], segmentPoint(seg, 1));
+			const	p0		= segmentPoint(seg, 0), p1 = segmentPoint(seg, 1);
+			const	radius	= Math.max(seg.shape.frame.x.len(), seg.shape.frame.y.len());
+			if (radius * (1 - Math.cos(seg.shape.sweep / 2)) <= tol)
+				sink.Line(p0, p1);
+			else
+				sink.Arc(p0, ...seg.shape.controlPoints() as [float2, float2], p1);
 			break;
 		}
 	}
@@ -656,12 +758,16 @@ function join(edges: Edge[], tol: number): curveVertex[] {
 		vertices.push(p);
 		return vertices.length - 1;
 	};
+	// a stretch two operands' boundaries share survives from each, the same way round; it is one edge of the result
 	const	starts	= new Map<number, number[]>();
-	edges.forEach((e, i) => {
-		const	k	= idOf(e.from);
-		starts.set(k, [...(starts.get(k) ?? []), i]);
-	});
 	const	used	= new Array<boolean>(edges.length).fill(false);
+	edges.forEach((e, i) => {
+		const	k	= idOf(e.from), to = idOf(e.to), m = segmentPoint(e.seg, 0.5);
+		const	from	= starts.get(k) ?? [];
+		used[i]	= from.some(j => idOf(edges[j].to) === to && segmentPoint(edges[j].seg, 0.5).sub(m).lensq() <= tol * tol);
+		if (!used[i])
+			starts.set(k, [...from, i]);
+	});
 	const	out: curveVertex[] = [];
 	for (let i = 0; i < edges.length; i++) {
 		if (used[i])
@@ -684,7 +790,7 @@ function join(edges: Edge[], tol: number): curveVertex[] {
 		const	sink	= curveMaker(out);
 		sink.Begin(contour[0].from);
 		for (const c of contour)
-			emit(sink, c.seg);
+			emit(sink, c.seg, tol);
 		sink.End(false);
 	}
 	return out;
@@ -692,10 +798,10 @@ function join(edges: Edge[], tol: number): curveVertex[] {
 
 /**
  * The region where `op` holds of the two filled paths, as contours. Both operands are filled by the non-zero winding
- * rule; the result's contours are directed so that the region is on their left. `a` and `b` may be curve vertices or
- * any CurveSource, and their segments (lines, quadratics, cubics, arcs) are kept as they are rather than flattened.
+ * rule; the result's contours are directed so that the region is on their left. `a` and `b` may be curve vertices, any
+ * CurveSource, or segments (circleArcSegment makes arcs exactly), which are kept as they are rather than flattened.
  */
-export function curveBoolean(a: CurveSource | curveVertex[], b: CurveSource | curveVertex[], op: BoolOp, options: BooleanOptions = {}): curveVertex[] {
+export function curveBoolean(a: Operand, b: Operand, op: BoolOp, options: BooleanOptions = {}): curveVertex[] {
 	const	segsA	= segmentsFrom(a);
 	const	segsB	= segmentsFrom(b);
 	const	ext		= new float2.extent();
@@ -703,9 +809,10 @@ export function curveBoolean(a: CurveSource | curveVertex[], b: CurveSource | cu
 		ext.combine(segmentBounds(s));
 	const	scale	= Math.max(1, ext.size().len(), ext.max.abs().len());
 	const	tol		= options.tol ?? 1e-9 * scale;
+	const	cuts	= splitParams([...segsA, ...segsB], tol);
 	const	edges	= [
-		...pieces(segsA, splitParams(segsA, segsB, tol), 0),
-		...pieces(segsB, splitParams(segsB, segsA, tol), 1),
+		...pieces(segsA, cuts.slice(0, segsA.length), 0, tol),
+		...pieces(segsB, cuts.slice(segsA.length), 1, tol),
 	];
-	return join(selectEdges(edges, a, b, op, tol, scale, options.eps), tol);
+	return join(selectEdges(edges, segsA, segsB, op, tol, scale, options.eps), tol);
 }
