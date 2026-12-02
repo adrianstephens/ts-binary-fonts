@@ -3,7 +3,8 @@
 // clash; hint zones are written and undone.   npx ts-node -P test/tsconfig.json test/cff.ts [font.otf...]
 import * as fs from 'fs';
 import { float2 } from '@isopodlabs/maths/vector';
-import { load, Font, TTF_OTF, curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3, charstring, stemEdges } from '../dist';
+import { load, Font, TTF_OTF, charstring, stemEdges } from '../dist';
+import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3 } from '@isopodlabs/planar';
 
 const FONTS = [
 	'/System/Library/Fonts/Supplemental/STIXGeneral.otf',

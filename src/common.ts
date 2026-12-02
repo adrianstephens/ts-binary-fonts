@@ -1,26 +1,13 @@
 /* eslint-disable no-debugger */
 import * as bin from '@isopodlabs/binary';
-import {Font, SFNTHeader, loadLocs, loadMetrics, ID, name} from './font.js';
-import {WOFF, WOFF2} from './woff.js';
+import { Font, SFNTHeader, loadLocs, loadMetrics, ID, name } from './font.js';
+import { WOFF, WOFF2 } from './woff.js';
 
 export {WOFF, WOFF2} from './woff.js';
 export {Font, Glyph, GlyphImage, GlyphRef, Metrics, ID} from './font.js';
 export {parseSVG, parseSVGpath, parseSVGshape, makeSVGPath, svgPath, type SVGDocument, type SVGShape} from './svg.js';
-export {CurveFlag, curveVertex,
-	ON_BEGIN, ON_CURVE, ON_END, OFF_BEZ2, OFF_BEZ3, OFF_ARC, ON_ARC,
-	type CurveSink, type CurveSource, ArcParams,
-	curveExtent, curveExtentQuick, curveDistance, curveWinding, curveFlatten,
-	bezier2Curve, bezier3Curve, curveSimplify,
-	makeCurve, makeCurveVertex, parseCurve, transformCurve, mapCurve,
-} from './curves.js';
-export {OP, type BoolOp, type BooleanOptions, curveBoolean} from './boolean.js';
-export {type StrokePoint, type StrokeOptions, glyphStrokes} from './strokes.js';
+export {type color, FILL, EXTEND, type ColorStop, type Gradient, type Fill } from './paint.js';
 export {CFF, type Hints, type HintZones, stemEdges, outlineExtent, charstring} from './cff.js';
-export {SEG, type Segment, type HitKind, type Intersection, type IntersectOptions,
-	lineSegment, bezier2Segment, bezier3Segment, arcSegment, circleArcSegment, type Operand, segmentsFrom,
-	segmentPoint, segmentTangent, segmentSplit, segmentSlice, segmentBounds, segmentLength,
-	segmentMonotone, segmentIntersections
-} from './boolean.js';
 
 export interface FontGroup {
 	fonts: Font[];

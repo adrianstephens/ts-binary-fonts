@@ -13,12 +13,7 @@
 			"browser": "./dist/browser.js",
 			"default": "./dist/index.js"
 		},
-		"./browser": "./dist/browser.js",
-		"./curves": {
-			"types": "./dist/curves.d.ts",
-			"browser": "./esm/curves.js",
-			"default": "./dist/curves.js"
-		}
+		"./browser": "./dist/browser.js"
 	},
 	"files": [
 		"dist/**/*.{js,d.ts}",
@@ -30,8 +25,8 @@
 		"serve:test": "node test/serve.js",
 		"watch": "tsc -watch -p ./",
 		"lint": "eslint \"src/**/*.ts\"",
-		"link": "npm link @isopodlabs/binary @isopodlabs/maths @isopodlabs/xml",
-		"update": "npm install @isopodlabs/binary@latest @isopodlabs/maths @isopodlabs/xml@latest"
+		"link": "npm link @isopodlabs/binary @isopodlabs/maths @isopodlabs/planar @isopodlabs/xml",
+		"update": "npm install @isopodlabs/binary@latest @isopodlabs/maths @isopodlabs/planar @isopodlabs/xml@latest"
 	},
 	"keywords": [
 		"binary",
@@ -45,6 +40,7 @@
 	"dependencies": {
 		"@isopodlabs/binary": "^3.0.0",
 		"@isopodlabs/maths": "^1.0.0",
+		"@isopodlabs/planar": "^0.1.0",
 		"@isopodlabs/xml": "^1.2.0"
 	},
 	"version": "0.7.0"

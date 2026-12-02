@@ -5,7 +5,8 @@
 //   node test/roundtrip.js [font...]        (default: some of the fonts macOS has)
 const fs = require('fs');
 const path = require('path');
-const { load, Font, WOFF, WOFF2, TTF_OTF, makeCurveVertex, parseCurve } = require('../dist/index.js');
+const { load, Font, WOFF, WOFF2, TTF_OTF } = require('../dist/index.js');
+const { makeCurveVertex, parseCurve } = require('@isopodlabs/planar');
 
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };

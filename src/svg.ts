@@ -1,8 +1,10 @@
 import * as xml from '@isopodlabs/xml';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import { bezier3Curve, parseCurve, makeCurve, transformCurve, curveExtent, type curveVertex, type CurveSink, type CurveSource, type Layer, ArcParams, color, FILL, Fill, EXTEND,
+import { bezier3Curve, parseCurve, makeCurve, transformCurve, curveExtent, type curveVertex, type CurveSink, type CurveSource, ArcParams,
 	putRect, putRoundedRect, putEllipse, putPolygon,
-} from './curves.js';
+} from '@isopodlabs/planar';
+import { color, FILL, Fill, EXTEND } from './paint.js';
+import type { Layer } from './colr.js';
 
 const numbers = (text: string | undefined) => (text?.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g) ?? []).map(Number);
 const length = (text: string | undefined, fallback = 0) => text === undefined ? fallback : (numbers(text)[0] ?? fallback);

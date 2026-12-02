@@ -1,7 +1,7 @@
 import * as bin from '@isopodlabs/binary';
 import * as xml from '@isopodlabs/xml';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2, bezier2Curve, parseCurve, transformCurve} from './curves.js';
+import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2, bezier2Curve, parseCurve, transformCurve} from '@isopodlabs/planar';
 import { makeSVG, makeSVGPath, SVGlayers, extractGlyphElement, mergeGlyphSVG } from './svg.js';
 
 import {CFF, type Hints, type HintZones} from "./cff.js";
@@ -2436,11 +2436,12 @@ export class Font extends makeClass<{
 			const doc	= svgs && getSVGTable(svgs, id);
 			return doc && !(doc.doc[0] === 0x1f && doc.doc[1] === 0x8b) && extractGlyphElement(bin.text.decode(doc.doc.subarray(0, doc.doc_length)), id);
 		};
+		// a composite's outline is its components' (placed), which the glyph's own curve does not have
 		const outline	= () => {
-			const glyph = this.getGlyph(id);
-			return glyph?.curve?.length && makeSVG(
-				[new xml.Element('path', {d: makeSVGPath(parseCurve(glyph.curve!)), fill: 'currentColor'})],
-				new float2.extent(float2(glyph.min.x, - glyph.max.y), float2(glyph.max.x, -glyph.min.x))
+			const glyph = this.getGlyph(id), curve = glyph && this.getGlyphCurves(id);
+			return curve?.length && makeSVG(
+				[new xml.Element('path', {d: makeSVGPath(parseCurve(curve)), fill: 'currentColor'})],
+				new float2.extent(float2(glyph!.min.x, -glyph!.max.y), float2(glyph!.max.x, -glyph!.min.y))
 			);
 		};
 		// a PNG's size is in its header: width and height, big-endian, after the signature and chunk name
@@ -2534,6 +2535,19 @@ export class Font extends makeClass<{
 		this.setGlyph(id, {curve});
 		this.setAdvance(id, advance);
 		return id;
+	}
+
+	// Takes away glyph `id`, the one addGlyph added last: its undo (undone in turn, the glyphs go in the order they came). A character
+	// mapped to it is left to be unmapped, as mapCharacter's undo does. Metrics made long to add it stay long.
+	removeAddedGlyph(id: number) {
+		if (!this.glyphdata || !this.added.length || id !== this.glyphdata.length - 1)
+			throw new Error(`glyph ${id} is not the one added last`);
+		this.glyphdata.pop();
+		this.added.pop();
+		this.hmtx!.metrics.pop();
+		this.edits.delete(id);
+		this.cached.length = Math.min(this.cached.length, id);
+		this.modified.add('glyf').add('hmtx');
 	}
 
 	// Character `code` drawn by glyph `id` (0 for none).

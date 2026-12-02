@@ -1,10 +1,8 @@
 import * as fs from 'fs';
 import { float2 } from '@isopodlabs/maths/vector';
-import {putEllipse, curveExtent, curveExtentQuick, type bezier2Curve} from '../dist/curves';
-import {
-	OP, type BoolOp, curveBoolean, curveWinding, curveDistance, makeCurve,
-	makeCurveVertex, ON_BEGIN, ON_CURVE, type CurveSource, type curveVertex, load, Font,
-} from '../dist';
+import { putEllipse, curveExtent, curveExtentQuick, type bezier2Curve } from '@isopodlabs/planar';
+import { load, Font } from '../dist';
+import { OP, type BoolOp, curveBoolean, curveWinding, curveDistance, makeCurve, makeCurveVertex, ON_BEGIN, ON_CURVE, type CurveSource, type curveVertex } from '@isopodlabs/planar';
 
 let	checks = 0, failures = 0;
 function ok(cond: boolean, msg: string) {

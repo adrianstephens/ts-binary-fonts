@@ -1,5 +1,7 @@
 import { float2 } from '@isopodlabs/maths/vector';
+import { readFileSync } from 'fs';
 import * as fontbin from '../dist';
+import * as planar from '@isopodlabs/planar';
 
 // lower every glyph of a CFF (cubic) font to quadratics, and check nothing cubic is left; and lower some arcs
 const FONT		= '/System/Library/Fonts/Supplemental/STIXGeneral.otf';
@@ -8,17 +10,17 @@ const TOL		= 1;	// font units
 
 // a circle of radius r about the origin, as arcs: a quarter turn each way, on the 2-off-curve and 1-off-curve forms
 function checkArcs() {
-	const r = 50, tol = 0.05, V = (x: number, y: number, flags: number) => fontbin.makeCurveVertex(float2(x, y), flags);
+	const r = 50, tol = 0.05, V = (x: number, y: number, flags: number) => planar.makeCurveVertex(float2(x, y), flags);
 	const outlines = [
 		[V(r, 0, 0), V(r, 2 * r, 8), V(2 * r, r, 8), V(0, r, 1)],
 		[V(r, 0, 0), V(r, -2 * r, 8), V(2 * r, -r, 8), V(0, -r, 1)],
 		[V(r, 0, 0), V(r, r, 8), V(0, r, 1)],
 	];
 	outlines.forEach((outline, i) => {
-		const lowered = fontbin.quadraticCurve(outline, tol);
+		const lowered = planar.bezier2Curve(outline, tol);
 		if (lowered.some(v => v.flags > OFF_BEZ2))
 			throw new Error(`arc ${i}: arc vertices remain`);
-		fontbin.parseCurve(lowered).run({
+		planar.parseCurve(lowered).run({
 			Bezier2(a, b, c) {
 				for (const t of [0, 0.25, 0.5, 0.75, 1]) {
 					const u = 1 - t, x = u * u * a.x + 2 * u * t * b.x + t * t * c.x, y = u * u * a.y + 2 * u * t * b.y + t * t * c.y;
@@ -33,7 +35,7 @@ function checkArcs() {
 (async() => {
 	checkArcs();
 
-	const loaded = await fontbin.loadFile(FONT);
+	const loaded = await fontbin.load(new Uint8Array(readFileSync(FONT)));
 	const font = loaded instanceof fontbin.Font ? loaded : (loaded as any)?.fonts?.[0];
 	if (!(font instanceof fontbin.Font))
 		throw new Error(`${FONT} did not load as a font`);
@@ -49,7 +51,7 @@ function checkArcs() {
 				continue;
 			}
 			++glyphs;
-			const lowered = fontbin.quadraticCurve(curve, TOL);
+			const lowered = planar.bezier2Curve(curve, TOL);
 			if (curve.some(v => v.flags > OFF_BEZ2))
 				++cubics;
 			before += curve.length;

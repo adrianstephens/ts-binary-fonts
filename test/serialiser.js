@@ -4,7 +4,7 @@
 const bin = require('@isopodlabs/binary');
 const { float2x3, float2 } = require('@isopodlabs/maths/vector');
 const { GlyphSerialiser } = require('../dist/font.js');
-const { curveVertex } = require('../dist/curves.js');
+const { curveVertex } = require('@isopodlabs/planar');
 
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };

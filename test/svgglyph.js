@@ -3,7 +3,8 @@
 // glyphs share left as the others have it.
 const fs = require('fs');
 const path = require('path');
-const { load, Font, TTF_OTF, parseSVGpath, makeCurve, bezier3Curve, parseCurve, parseSVGshape, parseSVG } = require('../dist/index.js');
+const { load, Font, TTF_OTF, parseSVGpath, parseSVGshape, parseSVG } = require('../dist/index.js');
+const { makeCurve, bezier3Curve, parseCurve } = require('@isopodlabs/planar');
 const svgPathCurve = d => bezier3Curve(makeCurve(parseSVGpath(d, true)), 1e-6);
 
 let bad = 0;

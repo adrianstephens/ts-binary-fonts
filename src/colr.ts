@@ -3,7 +3,8 @@ import { Font, vec2 } from './font.js';
 import { float2, float2x2, float2x3 } from '@isopodlabs/maths/vector';
 import { circle } from '@isopodlabs/maths/geometry';
 
-import {color, curveVertex, transformCurve, reverseCurve, direction, FILL, Fill, Layer, EXTEND} from './curves.js';
+import {curveVertex, transformCurve, reverseCurve, direction} from '@isopodlabs/planar';
+import {color, FILL, Fill, EXTEND} from './paint.js';
 
 const u8 		= bin.UINT8;
 const u16 		= bin.UINT16_BE;
@@ -13,6 +14,12 @@ const u24		= bin.UINT(24, true);
 
 const fixed32	= bin.asFixed(u32, 16);
 const fixed16	= bin.asFixed(u16, 14);
+
+
+export interface Layer {
+	curve:		curveVertex[];
+	fill:		Fill;
+};
 
 //-----------------------------------------------------------------------------
 //	CPAL	Color Palette Table

@@ -1,13 +1,8 @@
 import * as fs from 'fs';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import {ArcParams, putEllipse, type bezier2Curve} from '../dist/curves';
-import {
-	SEG, type Segment,
-	lineSegment, bezier2Segment, bezier3Segment, arcSegment,
-	segmentPoint, segmentSplit, segmentSlice, segmentBounds, segmentLength,
-	segmentMonotone, segmentIntersections, segmentsFrom,
-	load, Font, curveDistance, makeCurve, transformCurve,
-} from '../dist';
+import { ArcParams, putEllipse, type bezier2Curve } from '@isopodlabs/planar';
+import { load, Font } from '../dist';
+import { SEG, type Segment, lineSegment, bezier2Segment, bezier3Segment, arcSegment, segmentPoint, segmentSplit, segmentSlice, segmentBounds, segmentLength, segmentMonotone, segmentIntersections, segmentsFrom, curveDistance, makeCurve, transformCurve } from '@isopodlabs/planar';
 
 const	PI	= Math.PI;
 let		checks = 0, failures = 0;
@@ -333,7 +328,7 @@ function testGlyphs() {
 			if (!curve)
 				continue;
 			const	segs	= segmentsFrom(curve);
-			const	scale	= Math.max(1, float2.extent.from(curve.map(v => float2(v.x, v.y))).extent().len());
+			const	scale	= Math.max(1, float2.extent.from(curve.map(v => float2(v.x, v.y))).size().len());
 			++glyphs;
 			for (let i = 0; i < segs.length; i++) {
 				for (let j = i + 1; j < segs.length; j++) {

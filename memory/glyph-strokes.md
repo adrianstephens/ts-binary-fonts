@@ -1,12 +1,17 @@
 ---
 name: glyph-strokes
-description: strokes.ts glyphStrokes — medial-axis strokes of a glyph (port of the bitmaps extension's assistant/glyphs/strokes.py) for the stroke model; how it differs from the Python and why
+description: strokes.ts glyphStrokes (strokes as maths circle[]) — medial-axis strokes of a glyph (port of the bitmaps extension's assistant/glyphs/strokes.py) for the stroke model; how it differs from the Python and why
 metadata:
   type: project
 ---
 `glyphStrokes(curve, upm, options)` (src/strokes.ts, 2026-11-27): the centre lines + half widths of what a glyph's contours fill (non-zero), for the stroke model in the bitmaps extension. Port of strokes.py (H 0.004 em spacing, PRUNE 1.6, STRAIGHT 40°, cut at 120° turns, REACH 0.03, SPUR 4).
-- Voronoi = circumcentres of maths' `delaunay`; coincident centres of neighbouring triangles merged (as qhull has one vertex).
+- Voronoi = circumcentres of planar's `delaunay`; coincident centres of neighbouring triangles merged (as qhull has one vertex).
 - Not via curveBoolean(glyph, [], UNION): handwriting fonts (Gaegu) have outline folds — a 2-unit spike, a curve running 0.003 above a line it doubled back along — that broke the boolean. Instead the raw contours are flattened and sampled, and a sample is kept only if the winding is zero on one side and not the other (drops overlaps and zero-width spikes); inside test = non-zero winding of the same rings.
 - vs Python on 4 held-out fonts (assistant/glyphs/strokecase.py + strokecheck.ts in the extension): drawn IoU mean 0.99, min 0.87; ~90% same stroke count. The differences are prune ORDER: two short branches from one junction (a flat terminal's two corners, a square end's) — whichever is pruned first, the other survives; Python's order is qhull's, so both outcomes are in the training data. Not a port bug.
 - Expect: a square end's stroke runs into one corner; an L is one stroke (only turn-backs > 120° are cut); a hair-thin notch has a little axis loop.
-Test: test/strokes.ts (shapes + every letter of a font inside its glyph). 10-27 ms a letter.
+Test: test/strokes.ts (shapes + every letter of a font inside its glyph).
+2026-11-28 rewritten over maths types at the user's request (they dislike number[] points): StrokePoint = maths `circle` (centre float2, radius = half width), rings float2[][] straight from curveFlatten, Axis {discs: circle[], near}, circumcircles via circle.through (none for a flat triangle → not on the axis), circle.lerp for resampling, inside = maths polygonWinding (crossesRay). 3-4x faster (Algerian 28 -> 8.5 ms a letter; 63 glyphs of Georgia/Brush Script/Herculanum 17-19 -> 5 ms), mainly because crossesRay stopped allocating. Output identical to 1e-11 except 6 Georgia glyphs whose strokes gain 1-2 end points: crossesRay counts a point exactly on a downward edge's line, the old local winding did not (convention only; kept the shared one). assistant/strokesame.ts saves/compares output + timing for such rewrites.
+
+2026-11-28 split: the general part (medialAxis(edge, inside) + centreLines(axis, options in absolute units)) moved to maths geometry.ts for reuse by the bitmap editor's ink tracing (then, the same day, with delaunay into the new @isopodlabs/planar package); strokes.ts keeps the glyph part (curveFlatten rings, the overlap/fold sample filter, polygonWinding inside test, em-based options). Output unchanged (strokesame.ts).
+curveDistance(p, curve, rule: FillRule = 'evenodd') since 2026-11-28 ('nonzero' uses bezierWinding/ArcShape.winding/directed line crossings; even-odd path unchanged). Its old even-odd-only sign was wrong for fonts with overlapping contours; the extension's glyph atlas now passes 'nonzero' (scad curvepath2 still even-odd: its GPU inside test would need the same change). test/distance.ts.
+glyphStrokes leaves centreLines' `merge` and `cover` options off (added for ink tracing) so its output — the stroke model's training data — is unchanged; they would likely improve slanted crossings (x, t) and rounded ends.

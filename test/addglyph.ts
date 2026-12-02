@@ -2,7 +2,8 @@
 // (in the BMP and beyond it), every character it had still drawn by its glyph, and the glyph count in maxp and hmtx.
 //   npx ts-node -P test/tsconfig.json test/addglyph.ts [font.ttf...]
 import * as fs from 'fs';
-import { load, Font, TTF_OTF, curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2 } from '../dist';
+import { load, Font, TTF_OTF } from '../dist';
+import { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2 } from '@isopodlabs/planar';
 
 const FONTS = process.argv.length > 2 ? process.argv.slice(2) : [
 	'test/ALGER.TTF',
@@ -45,6 +46,10 @@ async function adds(file: string) {
 	const a = font.addGlyph(drawing, 700, 'uni0416');
 	const b = font.addGlyph(drawing.slice(0, 5), 650, 'u1F600');
 	check(a === n && b === n + 1 && font.numGlyphs() === n + 2, `ids ${a}, ${b} after ${n}`);
+	// one more, taken away again (undone): the font is as it was, and the next added gets its id
+	const c = font.addGlyph(drawing, 500, 'taken');
+	font.removeAddedGlyph(c);
+	check(c === n + 2 && font.numGlyphs() === n + 2, `a glyph added and taken away: ${font.numGlyphs()} glyphs`);
 	fresh.forEach((c, i) => font.mapCharacter(c, i % 2 ? b : a));
 	// a character moved to another glyph, and one taken away
 	const moved = 0x41, gone = 0x42;
